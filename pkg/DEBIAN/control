@@ -1,5 +1,5 @@
 Package: mint-update-pro
-Version: 2.2.0
+Version: 2.3.0
 Architecture: all
 Maintainer: Mint Update Pro <maintainer@example.invalid>
 Depends: python3 (>= 3.8), python3-gi, gir1.2-gtk-3.0, sudo, apt, pkexec | policykit-1, util-linux, libglib2.0-bin, systemd, xdg-utils

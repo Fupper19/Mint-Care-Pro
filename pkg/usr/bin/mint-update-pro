@@ -128,7 +128,7 @@ def make_report(error,details):
             lines.append(line[:240])
         if len(lines)==4:
             break
-    return '\n'.join([system_name()+' · Mint Care Pro 2.2',error]+lines)
+    return '\n'.join([system_name()+' · Mint Care Pro 2.3',error]+lines)
 
 
 def update(progress, log):
@@ -562,7 +562,7 @@ REPO='https://github.com/Fupper19/Mint-Care-Pro'
 def github_latest():
     import urllib.request,urllib.error
     req=urllib.request.Request('https://api.github.com/repos/Fupper19/Mint-Care-Pro/releases/latest',
-        headers={'Accept':'application/vnd.github+json','User-Agent':'Mint-Care-Pro/2.2'})
+        headers={'Accept':'application/vnd.github+json','User-Agent':'Mint-Care-Pro/2.3'})
     try:
         with urllib.request.urlopen(req,timeout=12) as response:
             data=json.loads(response.read(1024*1024))
@@ -574,7 +574,33 @@ def github_latest():
     if not re.fullmatch(r'v?[0-9]+(?:[.][0-9]+){1,2}',tag):
         raise ValueError('tag')
     nums=tuple(int(i) for i in tag.lstrip('v').split('.'))
-    return ('new' if (nums+(0,))[:3]>(2,2,0) else 'current'),tag
+    return ('new' if (nums+(0,))[:3]>(2,3,0) else 'current'),tag
+
+PROGRAMS='/usr/lib/mint-update-pro/programs'
+tasks['remove']='Afinstallation|Uninstall|Deinstallation'
+
+def filtered(items,text,order):
+    words=text.casefold().split()
+    visible=[i for i in items if all(w in (i['name']+' '+i['ref']+' '+scope_text(i)).casefold() for w in words)]
+    return sorted(visible,key=lambda i:((0 if order==0 else -i['size'] if order==1 else i['size']) if i['size'] or not order else float('inf'),i['name'].casefold()))
+
+def scope_text(item):
+    return {'deb':'DEB','user':t('Flatpak · min konto|Flatpak · my account|Flatpak · mein Konto'),
+            'system':t('Flatpak · alle brugere|Flatpak · all users|Flatpak · alle Nutzer')}[item['scope']]
+
+def estimate(item):
+    return '≈ '+GLib.format_size(item['size']) if item['size'] else t('Ukendt størrelse|Unknown size|Größe unbekannt')
+
+def remove_one(item):
+    def call(cmd):
+        return subprocess.run(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode
+    args=[PROGRAMS,'remove',item['scope'],item['token']]
+    if item['scope']=='deb':
+        if call([PROGRAMS,'check',item['key']]):
+            return 4
+        args.insert(0,'/usr/bin/pkexec')
+    return call(args)
+
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self,app):
@@ -588,6 +614,8 @@ class Window(Gtk.ApplicationWindow):
         provider=Gtk.CssProvider()
         provider.load_from_data(style)
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),provider,800)
+        self.view_id=0
+        self.program_notice=""
         self.root=box(spacing=15)
         self.root.set_border_width(21)
         self.add(self.root)
@@ -603,7 +631,7 @@ class Window(Gtk.ApplicationWindow):
         head.pack_start(self.emblem,False,False,0)
         self.set_activity(False)
         label(head,'Mint Care Pro','brand')
-        label(head,'2.2','soft',True)
+        label(head,'2.3','soft',True)
         self.language=dropdown(head,['Dansk','English','Deutsch'],LANG)
         self.language.connect('changed',self.language_changed)
         self.stack=Gtk.Stack()
@@ -613,7 +641,7 @@ class Window(Gtk.ApplicationWindow):
         self.root.pack_start(switch,False,False,0)
         self.root.pack_start(self.stack,True,True,0)
         self.pages={}
-        for key,title in [('home','Pleje|Care|Pflege'),('system','System'),('history','Historik|History|Verlauf'),('settings','Plan|Schedule|Zeitplan')]:
+        for key,title in [('home','Pleje|Care|Pflege'),('apps','Programmer|Apps|Programme'),('system','System'),('history','Historik|History|Verlauf'),('settings','Plan|Schedule|Zeitplan')]:
             scroll=Gtk.ScrolledWindow()
             scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
             content=box(spacing=12)
@@ -635,17 +663,22 @@ class Window(Gtk.ApplicationWindow):
     def language_changed(self,combo):
         global LANG
         if not self.busy and combo.get_active()>=0 and combo.get_active()!=LANG:
+            self.view_id+=1
+            self.program_notice=""
             LANG=combo.get_active()
             save('lang',str(LANG))
             GLib.idle_add(self.build)
 
     def show_tab(self,*args):
+        self.view_id+=1
         key=self.stack.get_visible_child_name()
         if not key or key=='home':
             return
         parent=self.pages[key]
         clear(parent)
-        if key=='system':
+        if key=='apps':
+            self.programs_page(parent)
+        elif key=='system':
             label(parent,t('Din computer|Your computer|Ihr Computer'),'big')
             data=box(parent,name='panel')
             for title,value in zip(['System','Kerne|Kernel|Kernel','CPU','RAM i brug / i alt|RAM used / total|RAM belegt / gesamt','Drev · ledig / i alt|Disk · free / total|Speicher · frei / gesamt'],overview()):
@@ -681,6 +714,109 @@ class Window(Gtk.ApplicationWindow):
             button(panel,'Gem plan|Save schedule|Zeitplan speichern',apply,True)
         parent.show_all()
 
+    def programs_page(self,parent):
+        label(parent,t('Programmer|Applications|Programme'),'big')
+        label(parent,t('Kun kendte tilvalgsprogrammer vises. Størrelsen er et skøn over den plads, du kan frigøre. Delte filer og gemte indstillinger kan reducere tallet.|Only recognised optional apps are shown. Shared files and retained settings may reduce the estimated space savings.|Nur bekannte Zusatzprogramme werden angezeigt. Gemeinsam genutzte Dateien und gespeicherte Einstellungen können den geschätzten Platzgewinn verringern.'),'soft')
+        if self.busy:
+            label(parent,t('Listen bliver klar, når opgaven er færdig.|The list will load when the task ends.|Die Liste wird nach dem Vorgang geladen.'),'mint')
+            return
+        if self.program_notice:
+            label(parent,self.program_notice,'mint')
+        line=box(parent,True)
+        query=Gtk.SearchEntry()
+        query.set_placeholder_text(t('Søg efter program eller pakke|Search app or package|Programm oder Paket suchen'))
+        line.pack_start(query,True,True,0)
+        order=dropdown(line,['Navn|Name|Name','Største først|Largest first|Größte zuerst','Mindste først|Smallest first|Kleinste zuerst'],0)
+        button(line,'Genindlæs|Reload|Neu laden',self.show_tab)
+        note=label(parent,t('Finder programmer …|Finding applications …|Programme werden gesucht …'),'soft')
+        results=box(parent)
+        stamp=self.view_id
+        def display(data):
+            if stamp!=self.view_id or self.busy:
+                return
+            options=data['items']
+            notices=[]
+            if 'deb' in data['notes']:
+                notices.append(t('DEB er skjult, fordi installationshistorikken ikke kunne bekræftes.|DEB hidden because the original installation could not be verified.|DEB ausgeblendet, da die ursprüngliche Installation nicht geprüft werden konnte.'))
+            if any(k in data['notes'] for k in ('user','system')):
+                notices.append(t('Nogle Flatpak-programmer kunne ikke kontrolleres.|Some Flatpak applications could not be checked.|Einige Flatpaks konnten nicht geprüft werden.'))
+            def redraw(*args):
+                if stamp!=self.view_id:
+                    return
+                clear(results)
+                visible=filtered(options,query.get_text(),order.get_active())
+                note.set_text(' · '.join([str(len(visible))+' '+t('vist|shown|angezeigt')]+notices))
+                if not visible:
+                    label(results,t('Ingen programmer matcher filtrene.|No applications match the filters.|Keine passenden Programme gefunden.'))
+                for item in visible:
+                    panel=box(results,True,name='panel')
+                    left=box(panel,spacing=4,grow=True)
+                    label(left,item['name'],'mint')
+                    label(left,scope_text(item)+' · '+estimate(item),'soft')
+                    label(left,item['ref'],'soft')
+                    button(panel,'Afinstaller|Uninstall|Deinstallieren',lambda x=item:self.uninstall(x))
+                results.show_all()
+            query.connect('search-changed',redraw)
+            order.connect('changed',redraw)
+            redraw()
+        def find():
+            try:
+                data=json.loads(subprocess.check_output([PROGRAMS,'list'],timeout=120))
+            except Exception:
+                data={'items':[],'notes':['deb','user']}
+            GLib.idle_add(display,data)
+        threading.Thread(target=find,daemon=True).start()
+
+    def uninstall(self,item):
+        if self.busy:
+            return
+        shared=item['scope']!='user'
+        prompt=t('Fjern programmet for alle brugere?|Remove the application for all users?|Programm für alle Nutzer entfernen?') if shared else t('Fjern programmet fra din konto?|Remove the app from your account?|Programm aus Ihrem Konto entfernen?')
+        info=item['name']+' · '+scope_text(item)+'\n'+item['ref']+'\n'+t('Anslået frigjort plads|Estimated space freed|Geschätzter Platzgewinn')+' · '+estimate(item)
+        info+='\n\n'+t('Luk programmet først. Kun det viste program vælges til afinstallation.|Close the app first. Only the displayed app is selected for removal.|Programm zuerst schließen. Nur das angezeigte Programm wird zur Deinstallation ausgewählt.')
+        if not question(self,prompt,info):
+            return
+        self.busy=True
+        self.view_id+=1
+        self.stack.set_sensitive(False)
+        self.exit_button.set_sensitive(False)
+        self.language.set_sensitive(False)
+        self.update_button.set_sensitive(False)
+        self.set_activity(True)
+        self.status.set_text(t('Kontrollerer og afinstallerer|Checking and uninstalling|Prüfen und entfernen')+' · '+item['name'])
+        def work():
+            try:
+                with exclusive():
+                    rc=remove_one(item)
+            except BlockingIOError:
+                rc=6
+            except Exception:
+                rc=5
+            try:
+                record('remove','ok' if rc==0 else 'cancel' if rc in (126,127) else 'fail',0,[item['key']])
+            except Exception:
+                pass
+            GLib.idle_add(self.removed,item,rc)
+        threading.Thread(target=work,daemon=True).start()
+
+    def removed(self,item,rc):
+        self.busy=False
+        self.stack.set_sensitive(True)
+        self.exit_button.set_sensitive(True)
+        self.language.set_sensitive(True)
+        self.update_button.set_sensitive(True)
+        self.set_activity(False)
+        reason={0:'Afinstalleret|Uninstalled|Deinstalliert',
+                3:'Listen er ændret. Vælg programmet igen.|List changed. Select the app again.|Liste geändert. Bitte erneut auswählen.',
+                4:'Stoppet. Det kunne ikke bekræftes, at kun den valgte pakke ville blive fjernet.|Stopped. Removal of only this package could not be verified.|Abbruch. Die alleinige Entfernung dieses Pakets konnte nicht bestätigt werden.',
+                6:steps['lock'],126:outcomes['cancel'],127:outcomes['cancel']}
+        self.program_notice=item['name']+' · '+t(reason.get(rc,'Afvist eller mislykket. Luk programmet og kontrollér dine rettigheder.|Denied or failed. Close the app and check permissions.|Abgelehnt oder fehlgeschlagen. Programm schließen und Rechte prüfen.'))
+        self.status.set_text(t(outcomes['ok' if not rc else 'cancel' if rc in (126,127) else 'fail']))
+        if not rc and self.result:
+            self.result['plan']=None
+            self.render()
+        self.show_tab()
+
     def start(self,task):
         if self.busy:
             return
@@ -698,6 +834,7 @@ class Window(Gtk.ApplicationWindow):
               'Alle filer i din papirkurv, også på tilsluttede drev, slettes. Det kan ikke fortrydes.|All items in your trash, including connected drives, will be deleted. This cannot be undone.|Alle Dateien im Papierkorb, auch auf verbundenen Laufwerken, werden endgültig gelöscht.'):
                 return
         self.busy=True
+        self.program_notice=''
         self.set_activity(True)
         self.result=None
         self.update_button.set_sensitive(False)
@@ -721,7 +858,7 @@ class Window(Gtk.ApplicationWindow):
         if self.busy:
             return
         dialog=Gtk.MessageDialog(transient_for=self,modal=True,message_type=Gtk.MessageType.INFO,
-                                 buttons=Gtk.ButtonsType.NONE,text='Mint Care Pro 2.2')
+                                 buttons=Gtk.ButtonsType.NONE,text='Mint Care Pro 2.3')
         dialog.format_secondary_text(t('Søg efter en ny version på GitHub, eller vælg en ZIP- eller DEB-fil, du allerede har hentet.|Check GitHub for a new release or open a downloaded ZIP or DEB file.|Auf GitHub nach Updates suchen oder eine ZIP- oder DEB-Datei auswählen.'))
         dialog.add_button(t('Annuller|Cancel|Abbrechen'),Gtk.ResponseType.CANCEL)
         dialog.add_button(t('Vælg fil|Choose file|Datei wählen'),1)
@@ -916,7 +1053,7 @@ class Window(Gtk.ApplicationWindow):
         self.exit_button.set_sensitive(True)
         self.language.set_sensitive(True)
         self.render()
-        if self.stack.get_visible_child_name() in ('history','system'):
+        if self.stack.get_visible_child_name() in ('history','system','apps'):
             self.show_tab()
 
     def render(self):

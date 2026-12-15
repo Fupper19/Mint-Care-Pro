@@ -1,0 +1,193 @@
+#!/usr/bin/python3 -I
+"""Inventory and remove one approved application. Never accepts a shell command."""
+import gzip, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+CATALOG = """
+google-chrome-stable com.google.Chrome Google Chrome
+brave-browser com.brave.Browser Brave
+vivaldi-stable com.vivaldi.Vivaldi Vivaldi
+microsoft-edge-stable com.microsoft.Edge Microsoft Edge
+chromium org.chromium.Chromium Chromium
+spotify-client com.spotify.Client Spotify
+vlc org.videolan.VLC VLC
+gimp org.gimp.GIMP GIMP
+inkscape org.inkscape.Inkscape Inkscape
+krita org.kde.krita Krita
+blender org.blender.Blender Blender
+audacity org.audacityteam.Audacity Audacity
+obs-studio com.obsproject.Studio OBS Studio
+kdenlive org.kde.kdenlive Kdenlive
+shotcut org.shotcut.Shotcut Shotcut
+handbrake fr.handbrake.ghb HandBrake
+darktable org.darktable.Darktable darktable
+rawtherapee com.rawtherapee.RawTherapee RawTherapee
+digikam org.kde.digikam digiKam
+openshot-qt org.openshot.OpenShot OpenShot
+musescore3 org.musescore.MuseScore MuseScore
+ardour org.ardour.Ardour Ardour
+calibre com.calibre_ebook.calibre Calibre
+freecad org.freecad.FreeCAD FreeCAD
+kicad org.kicad.KiCad KiCad
+code com.visualstudio.code Visual Studio Code
+codium com.vscodium.codium VSCodium
+sublime-text com.sublimetext.three Sublime Text
+discord com.discordapp.Discord Discord
+slack-desktop com.slack.Slack Slack
+zoom us.zoom.Zoom Zoom
+telegram-desktop org.telegram.desktop Telegram
+signal-desktop org.signal.Signal Signal
+steam-launcher com.valvesoftware.Steam Steam
+lutris net.lutris.Lutris Lutris
+supertuxkart net.supertuxkart.SuperTuxKart SuperTuxKart
+filezilla org.filezillaproject.Filezilla FileZilla
+qbittorrent org.qbittorrent.qBittorrent qBittorrent
+onlyoffice-desktopeditors org.onlyoffice.desktopeditors ONLYOFFICE
+keepassxc org.keepassxc.KeePassXC KeePassXC
+obsidian md.obsidian.Obsidian Obsidian
+zotero org.zotero.Zotero Zotero
+bitwarden com.bitwarden.desktop Bitwarden
+- com.github.tchx84.Flatseal Flatseal
+- com.heroicgameslauncher.hgl Heroic Games Launcher
+- org.gnome.Fractal Fractal
+- com.github.IsmaelMartinez.teams_for_linux Teams for Linux
+- com.jgraph.drawio.desktop draw.io
+- net.cozic.joplin_desktop Joplin
+- org.gnome.World.PikaBackup Pika Backup
+"""
+DEB,FLAT={},{}
+for line in CATALOG.strip().splitlines():
+    deb,app,name=line.split(' ',2)
+    if deb!='-':
+        DEB[deb]=name
+    FLAT[app]=name
+APT='/usr/bin/apt-get'
+DPKG='/usr/bin/dpkg-query'
+FP='/usr/bin/flatpak'
+BASELINE=Path('/var/log/installer/initial-status.gz')
+ENV={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C.UTF-8','DEBIAN_FRONTEND':'noninteractive','HOME':'/root'}
+
+def read(cmd,flat=False):
+    env=dict(os.environ,LC_ALL='C.UTF-8') if flat else ENV
+    return subprocess.check_output(cmd,stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+        env=env,timeout=45,text=True,errors='replace')
+
+def baseline():
+    with gzip.open(BASELINE,'rt',errors='replace') as stream:
+        packages={line[9:].strip().split(':')[0] for line in stream if line.startswith('Package: ')}
+    if not {'dpkg','apt','base-files'} <= packages:
+        raise ValueError('baseline')
+    return packages
+
+def candidates():
+    initial=baseline()
+    manual=set(read(['/usr/bin/apt-mark','showmanual']).split())
+    fmt='\t'.join('${'+s+'}' for s in ('Package','db:Status-Abbrev','Version','Installed-Size','Essential','Protected','Priority','Section','Architecture'))+'\n'
+    rows=read([DPKG,'-W','-f='+fmt]).splitlines()
+    native=read(['/usr/bin/dpkg','--print-architecture']).strip()
+    for row in rows:
+        fields=row.split('\t')
+        if len(fields)!=9:
+            continue
+        key,state,ver,size,essential,protected,priority,section,arch=fields
+        if key not in DEB or key in initial or key not in manual or state!='ii ':
+            continue
+        if essential not in ('','no') or protected not in ('','no') or priority not in ('optional','extra') or arch not in ('all',native):
+            continue
+        if section.split('/')[-1] in ('admin','kernel','base','libs','metapackages','x11','system') or not size.isdigit() or not ver:
+            continue
+        files=read([DPKG,'-L',key]).splitlines()
+        if not any(re.fullmatch('/usr/share/applications/[^/]+[.]desktop',f) for f in files):
+            continue
+        yield dict(key=key,name=DEB[key],scope='deb',version=ver,size=int(size)*1024,ref=key)
+
+def safe_plan(key):
+    if key not in DEB:
+        return False
+    report=read([APT,'-s','-o','APT::Get::AutomaticRemove=false','remove',key])
+    actions=re.findall(r'^(Remv|Purg|Inst|Conf) (\S+)',report,re.M)
+    return actions==[('Remv',key)] and bool(re.search(r'^0 upgraded, 0 newly installed, 1 to remove and \d+ not upgraded[.]',report,re.M))
+
+def flat_candidates(scope):
+    if scope not in ('user','system'):
+        raise ValueError('scope')
+    rows=read([FP,'list','--'+scope,'--app','--columns=ref,origin,active,size'],True)
+    for row in rows.splitlines():
+        fields=row.split('\t')
+        if len(fields)!=4:
+            continue
+        ref,origin,commit,size=fields
+        if ref.startswith('app/'):
+            ref=ref[4:]
+        parts=ref.split('/')
+        if len(parts)!=3 or parts[0] not in FLAT or origin!='flathub' or not commit:
+            continue
+        if not all(re.fullmatch('[A-Za-z0-9._-]+',s) for s in parts):
+            continue
+        full='app/'+ref
+        size=size.strip()
+        m=re.fullmatch(r'([0-9]+(?:[.,][0-9]+)?)\s*([KMGT]?)(i?)B',size,re.I)
+        if m:
+            size=str(int(float(m[1].replace(',','.'))*(1024 if m[3] else 1000)**' KMGT'.index(m[2].upper() or ' ')))
+        yield dict(key=parts[0],name=FLAT[parts[0]],scope=scope,ref=full,version=commit,
+                   size=int(size) if size.isdigit() else 0)
+
+def token(item):
+    return hashlib.sha256(json.dumps(item,sort_keys=True).encode()).hexdigest()
+
+def inventory():
+    items=[]
+    notes=[]
+    try:
+        items.extend(item for item in candidates() if safe_plan(item["key"]))
+    except (OSError,ValueError,EOFError,subprocess.SubprocessError):
+        notes.append('deb')
+    if os.path.isfile(FP):
+        for scope in ('user','system'):
+            try:
+                items.extend(flat_candidates(scope))
+            except (OSError,ValueError,subprocess.SubprocessError):
+                notes.append(scope)
+    for item in items:
+        item['token']=token(item)
+    return {'items':items,'notes':notes}
+
+def remove(scope,digest):
+    if not re.fullmatch('[a-f0-9]{64}',digest) or scope not in ('deb','user','system'):
+        return 2
+    if (scope=='deb')!=(os.geteuid()==0):
+        return 2
+    source=candidates() if scope=='deb' else flat_candidates(scope)
+    matches=[p for p in source if token(p)==digest]
+    if len(matches)!=1:
+        return 3
+    item=matches[0]
+    if scope=='deb':
+        if not safe_plan(item['key']):
+            return 4
+        # dpkg has no automatic dependency removal. Keep its dependency checks enabled.
+        cmd=['/usr/bin/dpkg','--remove',item['key']]
+    else:
+        cmd=[FP,'uninstall','--'+scope,'--app','--no-related','--noninteractive','-y',item['ref']]
+    result=subprocess.run(cmd,env=ENV if scope=='deb' else None,stdin=subprocess.DEVNULL)
+    return 0 if result.returncode==0 else 5
+
+def main(args):
+    os.chdir('/')
+    if os.geteuid()==0:
+        os.environ.clear()
+        os.environ.update(ENV)
+    try:
+        if args==['list'] and os.geteuid()!=0:
+            print(json.dumps(inventory()))
+            return 0
+        if len(args)==2 and args[0]=='check' and os.geteuid()!=0:
+            return 0 if safe_plan(args[1]) else 4
+        if len(args)==3 and args[0]=='remove':
+            return remove(*args[1:])
+    except (OSError,EOFError,ValueError,subprocess.SubprocessError):
+        return 5
+    return 2
+
+if __name__=='__main__':
+    sys.exit(main(sys.argv[1:]))
