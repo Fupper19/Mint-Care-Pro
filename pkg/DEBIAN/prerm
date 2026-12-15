@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+case "$1" in
+ remove|deconfigure|upgrade) rm -f /etc/sudoers.d/99-mint-update-pro ;;
+esac

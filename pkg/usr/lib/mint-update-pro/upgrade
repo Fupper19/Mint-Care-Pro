@@ -1,0 +1,65 @@
+#!/usr/bin/python3 -I
+import os, re, subprocess, sys, time
+from shutil import which
+
+def emit(msg):
+    print(msg,flush=True)
+
+def run(cmd):
+    if cmd[0]=='/usr/bin/apt-get' and '-y' in cmd:
+        with subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE) as proc:
+            for line in proc.stdout:
+                sys.stderr.buffer.write(line)
+                match=re.match(rb'^(Unpacking|Setting up) ([a-z0-9][a-z0-9+.:_-]*) ',line)
+                if match:
+                    emit(('unpack ' if match[1]==b'Unpacking' else 'setup ')+match[2].decode())
+            return proc.wait()==0
+    return subprocess.run(cmd,stdin=subprocess.DEVNULL,stdout=sys.stderr).returncode == 0
+
+def main():
+    os.chdir('/')
+    os.environ.clear()
+    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', HOME='/root',
+                      LC_ALL='C.UTF-8', DEBIAN_FRONTEND='noninteractive',
+                      NEEDRESTART_MODE='l', UCF_FORCE_CONFFOLD='1')
+    apt = ['/usr/bin/apt-get','-o','DPkg::Lock::Timeout=120','-o','Acquire::Retries=3']
+    install = apt + ['-o','Dpkg::Use-Pty=0','-y','--no-remove','-o','Dpkg::Options::=--force-confold']
+    steps = {'lists':apt+['-o','APT::Update::Error-Mode=any','update'],
+             'upgrade':install+['dist-upgrade'], 'check':apt+['check']}
+    if which('flatpak'):
+        steps['system']=['/usr/bin/flatpak','update','--system','-y','--noninteractive']
+    if which('updatedb'):
+        steps['index']=[which('updatedb')]
+    emit(' '.join(steps))
+    issues=[]
+    for key,cmd in steps.items():
+        emit(key)
+        print('\n@@MINTSTEP '+key,file=sys.stderr,flush=True)
+        ok=run(cmd)
+        if key=='lists' and not ok:
+            for delay in (5,15,30):
+                emit('retry')
+                time.sleep(delay)
+                print('\n@@MINTSTEP '+key,file=sys.stderr,flush=True)
+                ok=run(cmd)
+                if ok:
+                    break
+        if key=='upgrade' and not ok:
+            emit('fallback')
+            print('\n@@MINTSTEP '+key,file=sys.stderr,flush=True)
+            ok=run(install+['--with-new-pkgs','upgrade'])
+        if key=='check' and ok:
+            audit=subprocess.run(apt+['-s','dist-upgrade'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE)
+            ok=audit.returncode==0
+            if ok and re.search(rb'^(Inst |Remv )|\b[1-9][0-9]* not upgraded\.',audit.stdout,re.M):
+                sys.stderr.buffer.write(audit.stdout)
+                issues.append('pending')
+        if not ok:
+            issues.append(key)
+        emit('warn' if key in issues or (key=='check' and 'pending' in issues) else 'ok')
+    for issue in issues:
+        emit('issue '+issue)
+    return 2 if issues else 0
+
+if __name__ == '__main__':
+    sys.exit(main() if os.geteuid()==0 and len(sys.argv)==1 else 1)

@@ -1,0 +1,60 @@
+#!/usr/bin/python3 -I
+import hashlib, json, os, re, shutil, subprocess, sys
+
+apt=['/usr/bin/apt-get','-o','DPkg::Lock::Timeout=15']
+remove=['--purge','autoremove']
+
+def plan():
+    result=subprocess.run(apt+['-s']+remove,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,check=True)
+    data=result.stdout.decode('utf-8','replace')
+    packages=sorted(re.findall(r'^(?:Remv|Purg) ([a-z0-9][a-z0-9+.:_-]*)\b',data,re.M))
+    count=re.search(r'(\d+) to remove',data)
+    if not count or int(count[1])!=len(packages) or re.search(r'^(Inst|Conf) ',data,re.M):
+        raise ValueError('Kunne ikke kontrollere pakkelisten.')
+    return {'packages':packages,'digest':hashlib.sha256('\n'.join(packages).encode()).hexdigest()}
+
+def emit(value):
+    print(value,flush=True)
+
+def main():
+    os.chdir('/')
+    os.environ.clear()
+    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin',LC_ALL='C.UTF-8',
+                      DEBIAN_FRONTEND='noninteractive',NEEDRESTART_MODE='l')
+    if len(sys.argv)!=2:
+        return 1
+    if sys.argv[1]=='--preview':
+        emit(json.dumps(plan()))
+        return 0
+    if os.geteuid()!=0 or not re.fullmatch('[a-f0-9]{64}',sys.argv[1]):
+        return 1
+    os.environ['HOME']='/root'
+    emit('start verify')
+    expected=plan()
+    if expected['digest']!=sys.argv[1]:
+        emit('warn verify')
+        return 3
+    emit('ok verify')
+    tasks=[('cache',apt+['clean']),('oldcache',apt+['autoclean'])]
+    if expected['packages']:
+        tasks.append(('unused',apt+['-y']+remove))
+    for key,exe,args in [('index','updatedb',[]),('trim','fstrim',['-av'])]:
+        path=shutil.which(exe)
+        tasks.append((key,[path]+args if path else None))
+    failed=False
+    for key,cmd in tasks:
+        emit('start '+key)
+        if cmd is None:
+            emit('skip '+key)
+            continue
+        if key=='unused' and plan()!=expected:
+            emit('warn unused')
+            return 3
+        print('\n@@MINTSTEP '+key,file=sys.stderr,flush=True)
+        status=subprocess.run(cmd,stdin=subprocess.DEVNULL,stdout=sys.stderr).returncode
+        emit(('warn ' if status else 'ok ')+key)
+        failed=failed or bool(status)
+    return 2 if failed else 0
+
+if __name__=='__main__':
+    sys.exit(main())

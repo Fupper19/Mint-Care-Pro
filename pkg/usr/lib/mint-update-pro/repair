@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -I
+import os,subprocess,sys
+if os.geteuid()!=0 or len(sys.argv)!=1:
+    sys.exit(1)
+os.chdir('/')
+os.environ.clear()
+os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin',HOME='/root',LC_ALL='C.UTF-8',
+                  DEBIAN_FRONTEND='noninteractive',NEEDRESTART_MODE='l',UCF_FORCE_CONFFOLD='1')
+apt=['/usr/bin/apt-get','-o','DPkg::Lock::Timeout=60','-o','Dpkg::Options::=--force-confold','--no-remove']
+configure=['/usr/bin/dpkg','--force-confold','--configure','-a']
+def run(cmd):
+    return subprocess.run(cmd,stdin=subprocess.DEVNULL,stdout=sys.stderr).returncode
+print('configure',flush=True)
+run(configure)
+print('dependencies',flush=True)
+if run(apt+['-s','--fix-broken','install']) or run(apt+['-y','--fix-broken','install']):
+    sys.exit(1)
+print('check',flush=True)
+if run(configure) or run(apt+['check']):
+    sys.exit(1)
+audit=subprocess.run(['/usr/bin/dpkg','--audit'],stdout=subprocess.PIPE,stdin=subprocess.DEVNULL)
+sys.stderr.buffer.write(audit.stdout)
+sys.exit(int(bool(audit.returncode or audit.stdout.strip())))

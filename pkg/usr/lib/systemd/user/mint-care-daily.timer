@@ -1,0 +1,10 @@
+[Unit]
+Description=Mint Care Pro daily
+
+[Timer]
+OnCalendar=*-*-* 10:00:00
+Persistent=true
+Unit=mint-care.service
+
+[Install]
+WantedBy=timers.target

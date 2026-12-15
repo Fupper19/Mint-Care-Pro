@@ -1,0 +1,9 @@
+[Unit]
+Description=Mint Care Pro scheduled update
+ConditionPathExists=/usr/bin/mint-update-pro
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mint-update-pro --scheduled
+TimeoutStartSec=infinity
+TimeoutStopSec=15min

@@ -1,0 +1,1007 @@
+#!/usr/bin/python3 -I
+import os, subprocess, tempfile, threading
+import gi
+gi.require_version('Gtk','3.0')
+gi.require_version('GdkPixbuf','2.0')
+from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf
+ACTIVITY_GIF='/usr/share/mint-care-pro/working.gif'
+
+names = {'lists':'Henter pakkelister', 'upgrade':'Installerer systemopdateringer',
+         'check':'Kontrollerer pakker', 'index':'Opdaterer søgeindekset',
+         'system':'Opdaterer fælles Flatpak-programmer', 'user':'Opdaterer dine Flatpak-programmer'}
+helper = ['/usr/bin/sudo','-n','--','/usr/lib/mint-update-pro/upgrade']
+flatpak = '/usr/bin/flatpak'
+
+messages = {
+    'lists':'Nogle pakkelister kunne ikke hentes.',
+    'upgrade':'Nogle systempakker kunne ikke installeres.',
+    'pending':'Nogle pakker er udsat til en senere opdatering.',
+    'check':'Pakkekontrollen mislykkedes.',
+    'system':'Fælles Flatpak-programmer mangler opdatering.',
+    'user':'Dine Flatpak-programmer mangler opdatering.',
+    'index':'Søgeindekset kunne ikke opdateres.',
+    'access':'Systemopdateringen kræver en administratorkonto.',
+    'stop':'Systemopdateringen blev afbrudt.'}
+
+rules = [
+    (('no space left','not enough free space','insufficient disk space','ikke mere plads','ikke nok ledig plads','disk quota exceeded'),
+     'Der mangler plads. Åbn Diskforbrugsanalyse, og se, hvilket drev der er fyldt. Flyt store personlige filer fra det drev, og prøv igen.'),
+    (('read-only file system','skrivebeskyttet filsystem','input/output error'),
+     'Der er problemer med at skrive til drevet. Tag en sikkerhedskopi af dine filer, og få drevet kontrolleret før næste forsøg.'),
+    (('could not get lock','unable to acquire the dpkg frontend lock','unable to lock','is locked by another process','held by process','could not acquire lock'),
+     'Et andet program bruger pakkesystemet. Vent, til installationen er færdig, og tryk på Prøv igen.'),
+    (('dpkg was interrupted','dpkg blev afbrudt'),
+     'En tidligere installation blev afbrudt. Åbn Vis detaljer og find linjen med dpkg. Få hjælp til at afslutte installationen, før du prøver igen.'),
+    (('not valid yet','release file expired','certificate is not yet valid','certificate has expired'),
+     'Kontrollér dato, klokkeslæt og tidszone i systemindstillingerne. Hvis de passer, så vent og prøv igen senere.'),
+    (('no_pubkey','expkeysig','badsig','signature verification','signatures were invalid','is not signed','signatures couldn','certificate verification failed','gpg error','gpg-fejl'),
+     'Kilden kunne ikke bekræftes. Find kildens navn under Vis detaljer, og tjek udbyderens vejledning til signering. Lad sikkerhedskontrollen være slået til.'),
+    (('does not have a release file','404  not found','404 not found','no longer has a release file'),
+     'En pakkekilde er utilgængelig. Find adressen under Vis detaljer. Tjek i Softwarekilder, om kilden passer til din version af Linux Mint.'),
+    (('temporary failure resolving','could not resolve','couldn’t resolve','could not connect','failed to connect','could not reach','network is unreachable','connection timed out','name or service not known','kunne ikke forbinde','netværket er ikke tilgængeligt','could not resolve host','fejl ved navneopslag'),
+     'Åbn en hjemmeside for at teste nettet. Hvis den ikke åbner, så tilslut netværket igen. Virker nettet, kan serveren være optaget. Prøv igen senere.'),
+    (('unmet dependencies','broken packages','dependency problems','unfulfilled dependencies','uopfyldte afhængigheder'),
+     'Nogle pakker mangler afhængigheder. Hvis Synaptic er installeret, så vælg Redigér → Reparer ødelagte pakker, og gennemgå ændringerne, før du godkender dem.'),
+    (('hash sum mismatch','file has unexpected size'),
+     'Serverens filer stemmer ikke med pakkelisten. Vent lidt og prøv igen. Hvis det gentager sig, så vælg en anden officiel server i Softwarekilder.'),
+    (('removal is disabled','packages need to be removed'),
+     'Opdateringen kræver, at pakker fjernes. Se pakkenavnene under Vis detaljer, og få ændringerne gennemgået, før du fjerner noget.')
+]
+fallback = {
+    'lists':'Kontrollér, at du kan åbne en hjemmeside. Hvis nettet virker, så tjek adressen på pakkekilden under Vis detaljer.',
+    'pending':'Prøv igen om et par dage. Nogle opdateringer frigives gradvist. Hvis det fortsætter, så undersøg, om pakker er låst til en bestemt version.',
+    'system':'Gem dit arbejde, luk åbne Flatpak-programmer, og prøv igen. Se under Vis detaljer, hvilket program eller hvilken kilde der fejlede.',
+    'access':'Log ind med en administratorkonto. Hvis du allerede er administrator, så geninstaller Mint Care Pro for at gendanne appens tilladelse.',
+    'index':'Kontrollér ledig plads på systemdrevet. Fejlen gælder søgeindekset. Du kan prøve igen senere.',
+}
+fallback['user']=fallback['system']
+generic='Åbn Vis detaljer, og find den første fejlmeddelelse. Du kan kopiere den herfra og få hjælp til netop den fejl.'
+
+def diagnose(issues, log):
+    sections={'access':''}
+    key='access'
+    for raw in log:
+        line=raw.decode('utf-8','replace').replace('\x00','')
+        if line.startswith('@@MINTSTEP '):
+            key=line[11:].strip()
+            sections[key]=''
+        else:
+            sections[key]=(sections[key]+line)[-48000:]
+    tips=[]
+    details=[]
+    for key in dict.fromkeys(issues):
+        data=sections.get('check' if key=='pending' else key,'').strip()
+        if key=='stop' and not data:
+            data=list(sections.values())[-1].strip()
+        lower=data.lower()
+        tip=next((tip for patterns,tip in rules if any(t in lower for t in patterns)),fallback.get(key,generic))
+        if tip not in tips:
+            tips.append(tip)
+        details.append(messages[key]+'\n'+(data or 'Ingen yderligere oplysninger fra systemet.'))
+    return '\n\n'.join(tips),'\n\n'.join(details)
+
+
+import re
+import pwd
+
+def system_name():
+    try:
+        with open('/etc/os-release',encoding='utf-8',errors='replace') as f:
+            for line in f:
+                if line.startswith('PRETTY_NAME='):
+                    return line.split('=',1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return 'Linux'
+
+def clean_line(line):
+    line=re.sub(r'\x1b\[[0-9;]*[a-zA-Z]','',line)
+    line=re.sub(r'(?i)\b(?:https?|ftp|file|ssh)://\S+', '[adresse]',line)
+    line=re.sub(r'(?i)\b(?:authorization|cookie|password|passwd|adgangskode|token|secret|api[-_]?key|proxy-authorization|access_token)\s*[:=].*','[skjult]',line)
+    line=re.sub(r'\S+@\S+','[skjult]',line)
+    line=re.sub(r'(?:/home/|/run/user/|/root(?:/|$))\S*','[privat sti]',line)
+    line=re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<!\w)(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:]+','[IP]',line)
+    try:
+        user=pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        user=''
+    for value in (os.uname().nodename,user):
+        if value and value!='root':
+            line=re.sub(r'(?<!\w)'+re.escape(value)+r'(?!\w)','[skjult]',line,flags=re.I)
+    return ' '.join(line.split())
+
+def make_report(error,details):
+    candidates=[]
+    other=[]
+    for raw in details.splitlines():
+        raw=raw.strip()
+        if not raw or raw in messages.values() or raw in error:
+            continue
+        if re.search(r'(?i)^(E:|Err:|W:|fejl|error|sudo:|dpkg:)|failed|could not|cannot|denied|no space|not signed|no_pubkey|unmet dependencies|not upgraded|mislykkedes|kunne ikke',raw):
+            candidates.append(raw)
+        elif not raw.startswith(('Hit:','Get:','Setting up ','Unpacking ','Reading ')):
+            other.append(raw)
+    lines=[]
+    for raw in (candidates or other[-3:]):
+        line=clean_line(raw)
+        if line and line not in lines:
+            lines.append(line[:240])
+        if len(lines)==4:
+            break
+    return '\n'.join([system_name()+' · Mint Care Pro 2.2',error]+lines)
+
+
+def update(progress, log):
+    issues=[]
+    with subprocess.Popen(helper,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                          stderr=log,text=True) as proc:
+        plan=proc.stdout.readline().split()
+        done=0
+        active=False
+        for line in proc.stdout:
+            key=line.strip()
+            if key in names and not active and plan[done:done+1]==[key]:
+                progress('start',key)
+                active=True
+            elif active and key in ('ok','warn'):
+                progress(key,plan[done])
+                done+=1
+                active=False
+            elif active and key in ('retry','fallback'):
+                progress('detail','Prøver at hente pakkelisterne igen …' if key=='retry'
+                         else 'Installerer de pakker, der kan opdateres uden at fjerne andre.')
+            elif active and key.startswith(('unpack ','setup ')):
+                progress('detail',('Pakker ud • ' if key.startswith('unpack ') else 'Konfigurerer • ')+key.split(' ',1)[1])
+            elif key.startswith('issue ') and key[6:] in messages:
+                issues.append(key[6:])
+        status=proc.wait()
+    if not plan:
+        issues.append('access')
+    elif plan[:3]!=['lists','upgrade','check'] or done!=len(plan) or (status and not issues):
+        issues.append('stop')
+        if active:
+            progress('warn',plan[done])
+    if os.path.isfile(flatpak):
+        log.write(b'\n@@MINTSTEP user\n')
+        log.flush()
+        progress('start','user')
+        if subprocess.call([flatpak,'update','--user','-y','--noninteractive'],
+                           stdin=subprocess.DEVNULL,stdout=log,stderr=log):
+            issues.append('user')
+        progress('warn' if 'user' in issues else 'ok','user')
+    if 'upgrade' in issues and 'pending' in issues:
+        issues.remove('pending')
+    return issues
+
+completed={'lists':'Pakkelister hentet','upgrade':'Systemopdateringer behandlet',
+           'check':'Systempakker kontrolleret','index':'Søgeindeks opdateret',
+           'system':'Fælles Flatpak-programmer gennemgået','user':'Dine Flatpak-programmer gennemgået'}
+warnings={'lists':'Pakkelister mangler','upgrade':'Systemopdateringer udestår',
+          'check':'Nogle pakker kræver opmærksomhed','index':'Søgeindeks ikke opdateret',
+          'system':'Fælles Flatpak-opdateringer udestår','user':'Dine Flatpak-opdateringer udestår'}
+
+import json
+cleaner='/usr/lib/mint-update-pro/clean'
+names.update(verify='Kontrollerer pakkelisten',cache='Tømmer pakkelageret',
+             oldcache='Rydder gamle pakkefiler',unused='Fjerner ubrugte pakker og indstillinger',
+             trim='Kører TRIM på understøttede drev')
+completed.update(verify='Pakkeliste kontrolleret',cache='Pakkelager tømt',
+                 oldcache='Gamle pakkefiler kontrolleret',unused='Ubrugte pakker og indstillinger fjernet',
+                 trim='TRIM gennemført på understøttede drev')
+warnings.update(verify='Pakkelisten kunne ikke bekræftes',cache='Pakkelageret blev ikke tømt',
+                oldcache='Gamle pakkefiler kunne ikke ryddes',unused='Pakkefjernelse ikke fuldført',
+                trim='TRIM kunne ikke fuldføres')
+messages.update({k:v+'.' for k,v in warnings.items() if k not in messages})
+fallback['trim']='Nogle drev understøtter ikke TRIM. Se Vis detaljer for at finde det berørte drev.'
+fallback['verify']='Luk appen, og åbn den igen for at få en ny pakkeliste.'
+
+def preview_plan():
+    result=subprocess.run([cleaner,'--preview'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,timeout=60,check=True)
+    return json.loads(result.stdout)
+
+def cleanup(digest,progress,log):
+    issues=[]
+    with subprocess.Popen(['/usr/bin/pkexec',cleaner,digest],stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,stderr=log,text=True) as proc:
+        for line in proc.stdout:
+            parts=line.strip().split()
+            if len(parts)!=2 or parts[1] not in names:
+                continue
+            event,key=parts
+            if event in ('start','warn','skip','ok'):
+                progress(event,key)
+                if event=='warn':
+                    issues.append(key)
+        status=proc.wait()
+    return status,issues
+
+import sys,sqlite3,datetime,fcntl,contextlib,stat
+from pathlib import Path
+DATA=Path(GLib.get_user_data_dir())/'mint-care-pro'
+LIB=Path('/usr/lib/mint-update-pro')
+LANG=0
+
+def t(s):
+    parts=s.split('|')
+    return parts[LANG] if len(parts)==3 else s
+
+def db():
+    DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
+    conn=sqlite3.connect(str(DATA/'history.sqlite'))
+    conn.execute('CREATE TABLE IF NOT EXISTS events (stamp TEXT, task TEXT, outcome TEXT, gain INTEGER, issues TEXT)')
+    conn.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
+    return conn
+
+def pref(k,default=''):
+    with contextlib.closing(db()) as con:
+        row=con.execute('SELECT value FROM settings WHERE key=?',(k,)).fetchone()
+        return row[0] if row else default
+
+def save(k,v):
+    with contextlib.closing(db()) as con,con:
+        con.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',(k,v))
+
+def record(task,outcome,gain=0,issues=()):
+    with contextlib.closing(db()) as con,con:
+        con.execute('INSERT INTO events VALUES(?,?,?,?,?)',(datetime.datetime.now().strftime('%Y-%m-%d  %H:%M'),task,outcome,gain,','.join(issues)))
+        con.execute('DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY rowid DESC LIMIT 500)')
+
+@contextlib.contextmanager
+def exclusive():
+    DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (DATA/'run.lock').open('a') as f:
+        fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        yield
+
+def scheduled():
+    if pref('mode','off') not in ('daily','weekly'):
+        return 0
+    try:
+        with exclusive(),tempfile.TemporaryFile() as log:
+            issues=update(lambda *_:None,log)
+    except BlockingIOError:
+        record('auto','skip')
+        return 0
+    except Exception:
+        issues=['stop']
+    record('auto','fail' if issues else 'ok',0,issues)
+    return int(bool(issues))
+
+def schedule(mode):
+    units={'daily':'mint-care-daily.timer','weekly':'mint-care-weekly.timer'}
+    if mode not in ('off','daily','weekly'):
+        raise ValueError(mode)
+    def ctl(*args):
+        return subprocess.run(['/usr/bin/systemctl','--user',*args],capture_output=True,timeout=25,check=True)
+    save('mode','off')
+    ctl('daemon-reload')
+    ctl('disable','--now',*units.values())
+    if mode!='off':
+        save('mode',mode)
+        try:
+            ctl('enable','--now',units[mode])
+            ctl('is-active',units[mode])
+        except Exception:
+            save('mode','off')
+            raise
+
+def overview():
+    vals={}
+    try:
+        for line in Path('/proc/meminfo').read_text().splitlines():
+            if line.startswith(('MemTotal:','MemAvailable:')):
+                vals[line.split(':')[0]]=int(line.split()[1])*1024
+        cpu=next((x.split(':',1)[1].strip() for x in Path('/proc/cpuinfo').read_text().splitlines() if x.startswith('model name')),os.uname().machine)
+        total=vals['MemTotal']
+        v=os.statvfs('/')
+        fmt=GLib.format_size
+        return [system_name(),os.uname().release,cpu,fmt(total-vals['MemAvailable'])+' / '+fmt(total),fmt(v.f_bavail*v.f_frsize)+' / '+fmt(v.f_blocks*v.f_frsize)]
+    except (OSError,KeyError):
+        return [system_name(),os.uname().release,os.uname().machine,'—','—']
+
+def free():
+    sizes={}
+    for path in ('/', '/var/cache/apt',GLib.get_user_cache_dir(),GLib.get_user_data_dir()):
+        try:
+            fs=os.statvfs(path)
+            sizes[os.stat(path).st_dev]=fs.f_bavail*fs.f_frsize
+        except OSError:
+            pass
+    return sizes
+
+def gain(before,after):
+    return max(0,sum(after[k]-before[k] for k in before.keys() & after.keys()))
+
+def thumbnails():
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    try:
+        root=os.open(Path(GLib.get_user_cache_dir())/'thumbnails',flags)
+    except FileNotFoundError:
+        return
+    try:
+        for size in ('normal','large','x-large','xx-large'):
+            try:
+                folder=os.open(size,flags,dir_fd=root)
+            except FileNotFoundError:
+                continue
+            try:
+                for name in os.listdir(folder):
+                    if re.fullmatch('[a-fA-F0-9]{32}[.]png',name):
+                        try:
+                            if stat.S_ISREG(os.stat(name,dir_fd=folder,follow_symlinks=False).st_mode):
+                                os.unlink(name,dir_fd=folder)
+                        except FileNotFoundError:
+                            pass
+            finally:
+                os.close(folder)
+    finally:
+        os.close(root)
+
+def extras(options,progress,log):
+    bad=[]
+    for key in options:
+        progress('start',key)
+        try:
+            if key=='thumb':
+                thumbnails()
+            elif key=='trash':
+                subprocess.run(['/usr/bin/gio','trash','--empty'],stdin=subprocess.DEVNULL,stdout=log,stderr=log,check=True)
+            else:
+                raise ValueError(key)
+        except Exception as exc:
+            log.write((str(exc)+'\n').encode())
+            bad.append(key)
+        progress('warn' if key in bad else 'ok',key)
+    return bad
+
+def repair(progress,log):
+    with subprocess.Popen(['/usr/bin/pkexec',str(LIB/'repair')],stdout=subprocess.PIPE,stderr=log,stdin=subprocess.DEVNULL,text=True) as proc:
+        for key in proc.stdout:
+            if key.strip() in ('configure','dependencies','check'):
+                progress('detail',t(steps[key.strip()]))
+        return proc.wait()
+steps={
+'lists':'Hent pakkelister|Download package lists|Paketlisten laden',
+'upgrade':'Installér systemopdateringer|Install system updates|System aktualisieren',
+'check':'Kontrollér pakker|Check packages|Pakete prüfen',
+'system':'Opdatér fælles Flatpak-programmer|Update system Flatpaks|Systemweite Flatpaks aktualisieren',
+'user':'Opdatér egne Flatpak-programmer|Update personal Flatpaks|Eigene Flatpaks aktualisieren',
+'index':'Opdatér søgeindeks|Refresh search index|Suchindex aktualisieren',
+'verify':'Kontrollér pakkeliste|Verify package list|Paketliste prüfen',
+'cache':'Tøm pakkelager|Clear package cache|Paketcache leeren',
+'oldcache':'Ryd gamle pakkefiler|Clear old archives|Alte Paketdateien löschen',
+'unused':'Fjern ubrugte pakker og indstillinger|Purge unused packages|Unbenutzte Pakete und Einstellungen entfernen',
+'trim':'Kør TRIM|Run TRIM|TRIM ausführen',
+'thumb':'Ryd miniaturecache|Clear thumbnail cache|Vorschaubilder löschen',
+'trash':'Tøm papirkurv permanent|Empty trash permanently|Papierkorb endgültig leeren',
+'configure':'Afslutter afbrudte installationer|Finishing interrupted installations|Unterbrochene Installationen abschließen',
+'dependencies':'Reparerer afhængigheder|Repairing dependencies|Abhängigkeiten reparieren',
+'pending':'Udsatte pakker|Deferred packages|Zurückgestellte Pakete',
+'access':'Administratoradgang|Administrator access|Administratorzugriff',
+'stop':'Afbrudt|Interrupted|Unterbrochen',
+'changed':'Pakkelisten er ændret. Opdatér igen.|Package list changed. Update again.|Paketliste geändert. Erneut aktualisieren.',
+'lock':'Et andet job kører. Vent lidt.|Another job is running. Please wait.|Ein anderer Vorgang läuft. Bitte warten.',
+'preview':'Pakkelisten kunne ikke kontrolleres|Could not verify the package list|Paketliste konnte nicht geprüft werden'}
+tasks={'update':'Opdatering|Update|Aktualisierung','clean':'Rengøring|Cleanup|Bereinigung','auto':'Planlagt opdatering|Scheduled update|Geplantes Update','repair':'Reparation|Repair|Reparatur'}
+outcomes={'ok':'Gennemført|Completed|Abgeschlossen','fail':'Ikke fuldført|Incomplete|Unvollständig','skip':'Sprunget over|Skipped|Übersprungen','cancel':'Annulleret|Cancelled|Abgebrochen'}
+tips=[
+'Free up space on the affected drive and retry.|Auf dem betroffenen Laufwerk Platz schaffen und erneut versuchen.',
+'Check the drive for write errors before retrying.|Das Laufwerk vor dem nächsten Versuch auf Schreibfehler prüfen.',
+'Wait for the other installer to finish and retry.|Warten, bis die andere Installation abgeschlossen ist.',
+'Try Repair packages to finish the interrupted installation.|Mit Pakete reparieren die unterbrochene Installation abschließen.',
+'Check the date, time and time zone.|Datum, Uhrzeit und Zeitzone prüfen.',
+'Check the repository signature. Keep verification enabled.|Signatur der Paketquelle prüfen. Prüfung aktiviert lassen.',
+'Check whether the repository supports your version.|Prüfen, ob die Paketquelle Ihre Version unterstützt.',
+'Check your internet connection and try again later.|Internetverbindung prüfen und später erneut versuchen.',
+'Try Repair packages to resolve missing dependencies.|Mit Pakete reparieren die Abhängigkeiten prüfen.',
+'Wait for the mirror to synchronise and retry.|Auf die Synchronisierung des Spiegelservers warten.',
+'Review packages before removing anything.|Vor dem Entfernen die Paketliste prüfen.']
+def advice(keys,raw):
+    if 'changed' in keys or 'lock' in keys:
+        return t(steps[keys[0]])
+    if 'access' in keys:
+        return t('Brug en administratorkonto.|Use an administrator account.|Ein Administratorkonto verwenden.')
+    for i,(patterns,da) in enumerate(rules):
+        if any(x in raw.lower() for x in patterns):
+            if i in (3,8):
+                da='Prøv Reparer pakker for at afslutte installationen og kontrollere afhængigheder.'
+            return t(da+'|'+tips[i])
+    if 'pending' in keys:
+        return t('Nogle pakker er udsat. Prøv igen om et par dage.|Some packages are deferred. Try again in a few days.|Einige Pakete sind zurückgestellt. In einigen Tagen erneut versuchen.')
+    if LANG==0 and keys and keys[0] in fallback:
+        return fallback[keys[0]]
+    return t('Se detaljer og kopiér den første fejlmeddelelse.|See details and copy the first error.|Details öffnen und erste Fehlermeldung kopieren.')
+
+def detail(s):
+    for da,en,de in [('Prøver igen automatisk','Retrying automatically','Automatischer neuer Versuch'),('Installerer de øvrige pakker','Installing remaining packages','Übrige Pakete installieren'),('Pakker ud','Unpacking','Entpacken'),('Konfigurerer','Configuring','Konfiguration')]:
+        if s.startswith(da):
+            return (da,en,de)[LANG]+s[len(da):]
+    return s
+style=b"""
+#care, #care stack, #care viewport {background:#0d211f; color:#e7f6ec;}
+#care label {color:#dae9e4; font-size:14px;}
+#care #brand {font-size:21px; font-weight:800; color:#abf5cf;}
+#care #big {font-size:23px; font-weight:bold; color:#f4fffa;}
+#care #soft {color:#b0c9c1; font-size:13px;}
+#care #mint {color:#89ebbc; font-weight:bold;}
+#care #warn {color:#ffc991;}
+#care #panel {background:#193631; border-radius:14px; padding:14px;}
+#care button {background:#234841; border:none; box-shadow:none; border-radius:9px; padding:9px 13px; transition:background-color 160ms ease;}
+#care button:hover {background:#356158;}
+#care button label {text-shadow:none; font-weight:bold;}
+#care button:checked,#care button#primary {background:#8ee9b7;}
+#care button:checked label,#care button#primary label {color:#0d2923;}
+#care button:disabled {opacity:0.55;}
+#care progressbar trough, #care progressbar progress {background:#254840; border:none; border-radius:8px; min-height:6px;}
+#care progressbar progress {background:#81e7ba;}
+#care spinner {color:#8cebbc;}
+#care checkbutton check {border-color:#7fd8b6;}
+"""
+def box(parent=None,h=False,spacing=10,name=None,grow=False):
+    w=Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL if h else Gtk.Orientation.VERTICAL,spacing=spacing)
+    if name:
+        w.set_name(name)
+    if parent is not None:
+        parent.pack_start(w,grow,True,0)
+    return w
+
+def label(parent,text,name='',grow=False):
+    w=Gtk.Label(label=text,xalign=0)
+    w.set_name(name or 'body')
+    w.set_line_wrap(True)
+    w.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    w.set_max_width_chars(64)
+    parent.pack_start(w,grow,True,0)
+    return w
+
+def button(parent,title,fn,primary=False):
+    w=Gtk.Button(label=t(title))
+    if primary:
+        w.set_name('primary')
+    w.connect('clicked',lambda *_:fn())
+    parent.pack_start(w,False,False,0)
+    return w
+
+def clear(parent):
+    for w in parent.get_children():
+        w.destroy()
+
+def dropdown(parent,items,index):
+    w=Gtk.ComboBoxText()
+    for item in items:
+        w.append_text(t(item))
+    w.set_active(index)
+    parent.pack_start(w,False,False,0)
+    return w
+
+def details(parent,title,content):
+    exp=Gtk.Expander(label=t(title))
+    scroll=Gtk.ScrolledWindow()
+    scroll.set_size_request(350,150)
+    view=Gtk.TextView(editable=False,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+    view.get_buffer().set_text(content)
+    scroll.add(view)
+    exp.add(scroll)
+    parent.pack_start(exp,False,False,0)
+    return exp
+
+def question(parent,text,sub):
+    dialog=Gtk.MessageDialog(transient_for=parent,modal=True,message_type=Gtk.MessageType.QUESTION,
+                             buttons=Gtk.ButtonsType.NONE,text=t(text))
+    dialog.format_secondary_text(t(sub))
+    dialog.add_button(t('Annuller|Cancel|Abbrechen'),Gtk.ResponseType.CANCEL)
+    dialog.add_button(t('Fortsæt|Continue|Weiter'),Gtk.ResponseType.OK)
+    dialog.set_default_response(Gtk.ResponseType.CANCEL)
+    answer=dialog.run()
+    dialog.destroy()
+    return answer==Gtk.ResponseType.OK
+
+import zipfile,shutil
+
+def app_package(source):
+    """Stage a single local installer without using paths from the ZIP."""
+    limit=128*1024*1024
+    cache=Path(GLib.get_user_cache_dir())/'mint-care-pro'
+    cache.mkdir(mode=0o700,parents=True,exist_ok=True)
+    folder=Path(tempfile.mkdtemp(prefix='update-',dir=str(cache)))
+    package=folder/'MintCarePro.deb'
+    def stage(stream):
+        with package.open('xb') as out:
+            size=0
+            while True:
+                block=stream.read(65536)
+                if not block:
+                    break
+                size+=len(block)
+                if size>limit:
+                    raise ValueError('size')
+                out.write(block)
+    try:
+        if not source.is_file() or source.stat().st_size>limit:
+            raise ValueError('size')
+        if source.suffix.lower()=='.zip':
+            with zipfile.ZipFile(source) as archive:
+                files=[item for item in archive.infolist() if item.filename.lower().endswith('.deb') and not item.is_dir()]
+                if len(files)!=1 or files[0].file_size>limit:
+                    raise ValueError('archive')
+                with archive.open(files[0]) as stream:
+                    stage(stream)
+        elif source.suffix.lower()=='.deb':
+            with source.open('rb') as stream:
+                stage(stream)
+        else:
+            raise ValueError('type')
+        def read(*args):
+            return subprocess.check_output(args,stderr=subprocess.DEVNULL,text=True,timeout=10).strip()
+        def field(name):
+            return read('/usr/bin/dpkg-deb','-f',str(package),name)
+        if field('Package')!='mint-update-pro':
+            raise ValueError('package')
+        if field('Architecture') not in ('all',read('/usr/bin/dpkg','--print-architecture')):
+            raise ValueError('architecture')
+        version=field('Version')
+        current=read('/usr/bin/dpkg-query','-W','-f=${Version}','mint-update-pro')
+        if not re.fullmatch(r'[0-9][A-Za-z0-9.+:~-]{0,100}',version):
+            raise ValueError('version')
+        if subprocess.run(['/usr/bin/dpkg','--compare-versions',version,'gt',current],timeout=5).returncode:
+            raise ValueError('old')
+        return package,current,version
+    except Exception:
+        shutil.rmtree(folder,ignore_errors=True)
+        raise
+
+def launch_package(package):
+    for exe in ('/usr/bin/gdebi-gtk','/usr/bin/xdg-open'):
+        if os.access(exe,os.X_OK):
+            subprocess.Popen([exe,str(package)],start_new_session=True)
+            return
+    raise FileNotFoundError('installer')
+
+REPO='https://github.com/Fupper19/Mint-Care-Pro'
+def github_latest():
+    import urllib.request,urllib.error
+    req=urllib.request.Request('https://api.github.com/repos/Fupper19/Mint-Care-Pro/releases/latest',
+        headers={'Accept':'application/vnd.github+json','User-Agent':'Mint-Care-Pro/2.2'})
+    try:
+        with urllib.request.urlopen(req,timeout=12) as response:
+            data=json.loads(response.read(1024*1024))
+    except urllib.error.HTTPError as error:
+        if error.code==404:
+            return 'missing',''
+        raise
+    tag=data['tag_name']
+    if not re.fullmatch(r'v?[0-9]+(?:[.][0-9]+){1,2}',tag):
+        raise ValueError('tag')
+    nums=tuple(int(i) for i in tag.lstrip('v').split('.'))
+    return ('new' if (nums+(0,))[:3]>(2,2,0) else 'current'),tag
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self,app):
+        super().__init__(application=app,title='Mint Care Pro')
+        self.set_icon_name('mint-update-pro')
+        self.set_name('care')
+        self.set_default_size(710,630)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.busy=False
+        self.connect('delete-event',lambda *_:self.busy)
+        provider=Gtk.CssProvider()
+        provider.load_from_data(style)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),provider,800)
+        self.root=box(spacing=15)
+        self.root.set_border_width(21)
+        self.add(self.root)
+        self.result=None
+        self.build()
+        self.start('update')
+
+    def build(self):
+        clear(self.root)
+        head=box(self.root,True)
+        self.emblem=Gtk.Image()
+        self.emblem.set_size_request(56,56)
+        head.pack_start(self.emblem,False,False,0)
+        self.set_activity(False)
+        label(head,'Mint Care Pro','brand')
+        label(head,'2.2','soft',True)
+        self.language=dropdown(head,['Dansk','English','Deutsch'],LANG)
+        self.language.connect('changed',self.language_changed)
+        self.stack=Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(240)
+        switch=Gtk.StackSwitcher(stack=self.stack)
+        self.root.pack_start(switch,False,False,0)
+        self.root.pack_start(self.stack,True,True,0)
+        self.pages={}
+        for key,title in [('home','Pleje|Care|Pflege'),('system','System'),('history','Historik|History|Verlauf'),('settings','Plan|Schedule|Zeitplan')]:
+            scroll=Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+            content=box(spacing=12)
+            content.set_border_width(5)
+            scroll.add(content)
+            self.stack.add_titled(scroll,key,t(title))
+            self.pages[key]=content
+        self.home=self.pages['home']
+        self.stack.connect('notify::visible-child-name',self.show_tab)
+        foot=box(self.root,True)
+        self.status=label(foot,'','soft',True)
+        self.update_button=button(foot,'Opdatér appen|Update app|App aktualisieren',self.update_app)
+        self.update_button.set_tooltip_text(t('Tjek GitHub eller vælg en fil|Check GitHub or choose a file|GitHub prüfen oder Datei wählen'))
+        self.exit_button=button(foot,'Luk|Close|Schließen',self.close)
+        self.root.show_all()
+        if self.result:
+            self.render()
+
+    def language_changed(self,combo):
+        global LANG
+        if not self.busy and combo.get_active()>=0 and combo.get_active()!=LANG:
+            LANG=combo.get_active()
+            save('lang',str(LANG))
+            GLib.idle_add(self.build)
+
+    def show_tab(self,*args):
+        key=self.stack.get_visible_child_name()
+        if not key or key=='home':
+            return
+        parent=self.pages[key]
+        clear(parent)
+        if key=='system':
+            label(parent,t('Din computer|Your computer|Ihr Computer'),'big')
+            data=box(parent,name='panel')
+            for title,value in zip(['System','Kerne|Kernel|Kernel','CPU','RAM i brug / i alt|RAM used / total|RAM belegt / gesamt','Drev · ledig / i alt|Disk · free / total|Speicher · frei / gesamt'],overview()):
+                label(data,t(title),'mint')
+                label(data,value).set_selectable(True)
+            button(parent,'Opdatér visning|Refresh|Aktualisieren',self.show_tab)
+        elif key=='history':
+            with contextlib.closing(db()) as con:
+                rows=list(con.execute('SELECT * FROM events ORDER BY rowid DESC'))
+            label(parent,t('Historik|History|Verlauf'),'big')
+            label(parent,t('Anslået frigjort ved rengøring · |Estimated cleanup savings · |Geschätzte Freigabe · ')+GLib.format_size(sum(r[3] for r in rows)),'mint')
+            label(parent,t('De seneste 500 aktiviteter på denne konto.|Last 500 activities on this account.|Die letzten 500 Vorgänge dieses Kontos.'),'soft')
+            for stamp,task,state,size,issues in rows:
+                panel=box(parent,name='panel',spacing=4)
+                label(panel,stamp+'    '+t(tasks[task])+' · '+t(outcomes[state]),'mint' if state=='ok' else 'warn')
+                if task=='clean':
+                    label(panel,'≈ '+GLib.format_size(size))
+                if issues:
+                    label(panel,', '.join(t(steps.get(k,k)) for k in issues.split(',')),'soft')
+        else:
+            label(parent,t('Automatisk opdatering|Automatic updates|Automatische Updates'),'big')
+            panel=box(parent,name='panel')
+            modes=['off','daily','weekly']
+            choice=dropdown(panel,['Slået fra|Off|Aus','Dagligt kl. 10|Daily at 10 am|Täglich um 10 Uhr','Lørdag kl. 10|Saturday at 10 am|Samstag um 10 Uhr'],modes.index(pref('mode','off')))
+            label(panel,t('Lokal tid. En oversprunget kørsel kan starte ved næste login. Kun system og Flatpak opdateres. Rengøring og genstart kræver dit valg.|Local time. Missed runs may start at next login. Only system and Flatpak updates run. Cleanup and restart stay manual.|Ortszeit. Verpasste Läufe können bei der nächsten Anmeldung starten. Nur System und Flatpaks werden aktualisiert. Bereinigung und Neustart bleiben manuell.'))
+            hint=label(panel,'','mint')
+            def apply():
+                try:
+                    schedule(modes[choice.get_active()])
+                    hint.set_text(t('Planen er gemt.|Schedule saved.|Zeitplan gespeichert.'))
+                except Exception as exc:
+                    hint.set_text(t('Planen kunne ikke aktiveres. |Could not activate schedule. |Zeitplan nicht aktiviert. ')+str(exc))
+            button(panel,'Gem plan|Save schedule|Zeitplan speichern',apply,True)
+        parent.show_all()
+
+    def start(self,task):
+        if self.busy:
+            return
+        if task=='repair' and not question(self,'Reparer pakker?|Repair packages?|Pakete reparieren?',
+            'Afslut afbrudte installationer og installér manglende afhængigheder uden at fjerne pakker.|Finish interrupted installations and install missing dependencies without removing packages.|Unterbrochene Installationen abschließen und fehlende Abhängigkeiten installieren, ohne Pakete zu entfernen.'):
+            return
+        options=[]
+        digest=None
+        if task=='clean':
+            if not self.result or not self.result['plan']:
+                return
+            digest=self.result['plan']['digest']
+            options=[k for k,w in self.choices.items() if w.get_active()]
+            if 'trash' in options and not question(self,'Tøm papirkurven permanent?|Permanently empty trash?|Papierkorb endgültig leeren?',
+              'Alle filer i din papirkurv, også på tilsluttede drev, slettes. Det kan ikke fortrydes.|All items in your trash, including connected drives, will be deleted. This cannot be undone.|Alle Dateien im Papierkorb, auch auf verbundenen Laufwerken, werden endgültig gelöscht.'):
+                return
+        self.busy=True
+        self.set_activity(True)
+        self.result=None
+        self.update_button.set_sensitive(False)
+        self.exit_button.set_sensitive(False)
+        self.language.set_sensitive(False)
+        clear(self.home)
+        self.stack.get_child_by_name('home').get_vadjustment().set_value(0)
+        self.status.set_text(t('Arbejder …|Working …|In Arbeit …'))
+        self.heading=label(self.home,t(tasks[task]),'big')
+        self.bar=Gtk.ProgressBar()
+        self.home.pack_start(self.bar,False,False,0)
+        self.bar.set_pulse_step(0.035)
+        self.timer=GLib.timeout_add(70,self.pulse)
+        self.detail=label(self.home,t('Vent et øjeblik …|Please wait …|Bitte warten …'),'soft')
+        self.activity=box(self.home,name='panel')
+        self.rows={}
+        self.home.show_all()
+        threading.Thread(target=self.worker,args=(task,digest,options),daemon=True).start()
+
+    def update_app(self):
+        if self.busy:
+            return
+        dialog=Gtk.MessageDialog(transient_for=self,modal=True,message_type=Gtk.MessageType.INFO,
+                                 buttons=Gtk.ButtonsType.NONE,text='Mint Care Pro 2.2')
+        dialog.format_secondary_text(t('Søg efter en ny version på GitHub, eller vælg en ZIP- eller DEB-fil, du allerede har hentet.|Check GitHub for a new release or open a downloaded ZIP or DEB file.|Auf GitHub nach Updates suchen oder eine ZIP- oder DEB-Datei auswählen.'))
+        dialog.add_button(t('Annuller|Cancel|Abbrechen'),Gtk.ResponseType.CANCEL)
+        dialog.add_button(t('Vælg fil|Choose file|Datei wählen'),1)
+        dialog.add_button(t('Tjek GitHub|Check GitHub|GitHub prüfen'),2)
+        choice=dialog.run()
+        dialog.destroy()
+        if choice==1:
+            self.choose_app()
+        elif choice==2:
+            self.busy=True
+            self.root.set_sensitive(False)
+            self.set_activity(True)
+            self.status.set_text(t('Tjekker GitHub …|Checking GitHub …|GitHub wird geprüft …'))
+            def check():
+                try:
+                    result=github_latest()
+                except Exception:
+                    result=('offline','')
+                GLib.idle_add(self.release_result,*result)
+            threading.Thread(target=check,daemon=True).start()
+
+    def release_result(self,state,tag):
+        self.root.set_sensitive(True)
+        self.set_activity(False)
+        self.busy=False
+        self.status.set_text('')
+        if state=='new':
+            if question(self,'Mint Care Pro '+tag,'Åbn udgivelsen i din browser. Hent installationsfilen, og brug Opdatér appen → Vælg fil.|Open the release in your browser. Download the installer and use Update app → Choose file.|Version im Browser öffnen. Paket herunterladen und App aktualisieren → Datei wählen verwenden.'):
+                Gtk.show_uri_on_window(self,REPO+'/releases/tag/'+tag,Gdk.CURRENT_TIME)
+        else:
+            self.status.set_text(t({'missing':'Ingen offentlig udgivelse fundet.|No public release found.|Keine öffentliche Version gefunden.',
+                'current':'Ingen nyere version fundet.|No newer release found.|Keine neuere Version gefunden.',
+                'offline':'Kunne ikke tjekke GitHub.|Cannot check GitHub.|GitHub nicht erreichbar.'}[state]))
+
+
+    def choose_app(self):
+        if self.busy:
+            return
+        dialog=Gtk.FileChooserDialog(title=t('Vælg ny Mint Care Pro-pakke|Choose a new Mint Care Pro package|Neues Mint Care Pro-Paket auswählen'),
+            transient_for=self,modal=True,action=Gtk.FileChooserAction.OPEN)
+        dialog.add_button(t('Annuller|Cancel|Abbrechen'),Gtk.ResponseType.CANCEL)
+        dialog.add_button(t('Vælg fil|Choose file|Datei auswählen'),Gtk.ResponseType.OK)
+        dialog.set_local_only(True)
+        downloads=GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+        if downloads and os.path.isdir(downloads):
+            dialog.set_current_folder(downloads)
+        filt=Gtk.FileFilter()
+        filt.set_name('Mint Care Pro  ·  ZIP / DEB')
+        for pattern in ('*.deb','*.zip','*.DEB','*.ZIP'):
+            filt.add_pattern(pattern)
+        dialog.add_filter(filt)
+        choice=dialog.run()
+        path=dialog.get_filename()
+        dialog.destroy()
+        if choice!=Gtk.ResponseType.OK or not path:
+            return
+        self.busy=True
+        self.root.set_sensitive(False)
+        self.status.set_text(t('Kontrollerer fil …|Checking file …|Datei wird geprüft …'))
+        def check():
+            try:
+                result=app_package(Path(path))
+                GLib.idle_add(self.install_app,result,'')
+            except Exception as exc:
+                GLib.idle_add(self.install_app,None,str(exc))
+        threading.Thread(target=check,daemon=True).start()
+
+    def install_app(self,result,reason):
+        self.root.set_sensitive(True)
+        self.busy=False
+        self.status.set_text('')
+        if not result:
+            if reason=='old':
+                info=t('Den valgte fil er samme version eller ældre.|The selected file is the same version or older.|Die gewählte Version ist gleich oder älter.')
+            else:
+                info=t('Vælg en gyldig Mint Care Pro-fil (.deb eller .zip) til denne computer.|Choose a valid Mint Care Pro file (.deb or .zip) for this computer.|Gültige Mint Care Pro-Datei (.deb oder .zip) für diesen Rechner auswählen.')
+            self.status.set_text(info)
+            return
+        package,current,version=result
+        title='Mint Care Pro   '+current+'  →  '+version
+        if not question(self,title,'Brug kun en fil fra en kilde, du stoler på. Appen lukker, og installationen åbnes. Godkend den dér, og åbn appen igen bagefter.|Only use a trusted file. The app will close and the installer will open. Approve installation there and reopen the app afterwards.|Nur vertrauenswürdige Dateien verwenden. Die App schließt sich. Installation im neuen Fenster bestätigen und App anschließend erneut öffnen.'):
+            shutil.rmtree(package.parent,ignore_errors=True)
+            return
+        try:
+            launch_package(package)
+        except OSError:
+            self.status.set_text(t('Kunne ikke åbne installationsprogrammet.|Could not open installer.|Installationsprogramm konnte nicht geöffnet werden.'))
+            shutil.rmtree(package.parent,ignore_errors=True)
+            return
+        self.close()
+
+    def set_activity(self,active):
+        if active:
+            try:
+                animation=GdkPixbuf.PixbufAnimation.new_from_file(ACTIVITY_GIF)
+                self.emblem.set_from_animation(animation)
+                self.emblem.set_tooltip_text(t('Arbejder …|Working …|In Arbeit …'))
+                return
+            except GLib.Error:
+                pass
+        self.emblem.set_from_icon_name('mint-update-pro',Gtk.IconSize.DND)
+        self.emblem.set_pixel_size(48)
+        self.emblem.set_tooltip_text(None)
+
+    def pulse(self):
+        if self.busy:
+            self.bar.pulse()
+        return self.busy
+
+    def event(self,event,key):
+        if event=='detail':
+            self.detail.set_text(detail(key))
+            return
+        if event=='start':
+            self.rows[key]=label(self.activity,'●   '+t(steps[key]),'mint')
+            self.rows[key].show()
+            self.detail.set_text(t(steps[key]))
+        elif key in self.rows:
+            row=self.rows[key]
+            row.set_name('warn' if event=='warn' else 'soft')
+            row.set_text({'ok':'✓','warn':'!','skip':'–'}[event]+'   '+t(steps[key]))
+
+    def worker(self,task,digest,options):
+        events={}
+        def send(event,key):
+            if event!='detail':
+                events[key]=event
+            GLib.idle_add(self.event,event,key)
+        issues=[]
+        plan=None
+        size=0
+        raw=''
+        state='ok'
+        try:
+            with exclusive(),tempfile.TemporaryFile() as log:
+                if task=='update':
+                    issues=update(send,log)
+                    if not issues:
+                        send('detail',t('Kontrollerer rengøringsforslag …|Checking cleanup options …|Bereinigung wird geprüft …'))
+                        try:
+                            plan=preview_plan()
+                        except Exception:
+                            plan=None
+                elif task=='repair':
+                    rc=repair(send,log)
+                    if rc in (126,127):
+                        state='cancel'
+                    elif rc:
+                        issues=['dependencies']
+                else:
+                    before=free()
+                    rc,issues=cleanup(digest,send,log)
+                    if rc in (126,127):
+                        state='cancel'
+                    elif rc==3:
+                        issues=['changed']
+                    elif rc and not issues:
+                        issues=['stop']
+                    elif not rc:
+                        issues+=extras(options,send,log)
+                    size=gain(before,free())
+                if issues:
+                    log.seek(0)
+                    if task=='update':
+                        _,raw=diagnose(issues,log)
+                        if LANG:
+                            for key in messages:
+                                raw=raw.replace(messages[key],t(steps.get(key,key)))
+                            raw=raw.replace('Ingen yderligere oplysninger fra systemet.',t('Ingen detaljer|No details|Keine Details'))
+                    else:
+                        raw=log.read()[-48000:].decode('utf-8','replace')
+        except BlockingIOError:
+            issues=['lock']
+        except Exception as exc:
+            issues=['stop']
+            raw=str(exc)
+        if issues:
+            state='fail'
+        saved=True
+        try:
+            record(task,state,size,issues)
+        except Exception:
+            saved=False
+        GLib.idle_add(self.finish,dict(task=task,state=state,issues=issues,raw=raw.replace(chr(0),''),size=size,plan=plan,events=events,saved=saved))
+
+    def finish(self,result):
+        GLib.source_remove(self.timer)
+        self.result=result
+        self.busy=False
+        self.set_activity(False)
+        self.update_button.set_sensitive(True)
+        self.exit_button.set_sensitive(True)
+        self.language.set_sensitive(True)
+        self.render()
+        if self.stack.get_visible_child_name() in ('history','system'):
+            self.show_tab()
+
+    def render(self):
+        r=self.result
+        task=r['task']
+        state=r['state']
+        clear(self.home)
+        self.stack.get_child_by_name('home').get_vadjustment().set_value(0)
+        self.status.set_text(t(outcomes[state]) if r['saved'] else t('Historik ikke gemt|History unavailable|Verlauf nicht gespeichert'))
+        titles={'update':'Din Linux Mint er nu opdateret.|Linux Mint is up to date.|Linux Mint ist aktuell.',
+                'repair':'Pakkerne er kontrolleret.|Package check passed.|Paketprüfung erfolgreich.',
+                'clean':'Rengøring gennemført|Cleanup complete|Bereinigung abgeschlossen'}
+        label(self.home,t(titles[task]) if state=='ok' else t(tasks[task])+' · '+t(outcomes[state]),'big')
+        if task=='clean' and state!='cancel':
+            label(self.home,t('Anslået frigjort plads · |Estimated space freed · |Geschätzte Freigabe · ')+GLib.format_size(r['size']),'mint')
+        if state=='fail':
+            info=box(self.home,name='panel')
+            why=', '.join(t(steps.get(k,k)) for k in r['issues'])
+            label(info,why,'warn')
+            label(info,advice(r['issues'],r['raw']))
+            report=make_report(why,r['raw'])
+            hint=label(info,'','soft')
+            def copy():
+                try:
+                    cb=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                    cb.set_text(report,-1)
+                    cb.store()
+                    hint.set_text(t('Kopieret · Indsæt med Ctrl+V|Copied · Paste with Ctrl+V|Kopiert · Mit Strg+V einfügen'))
+                except Exception:
+                    hint.set_text(t('Markér teksten og tryk Ctrl+C|Select the text and press Ctrl+C|Text markieren und Strg+C drücken'))
+            button(info,'Kopiér fejlrapport|Copy error report|Fehlerbericht kopieren',copy)
+            details(info,'Se fejlrapport før deling|Preview report|Bericht prüfen',report)
+            if r['raw']:
+                details(info,'Vis detaljer|Show details|Details anzeigen',r['raw'])
+        if r['plan']:
+            panel=box(self.home,name='panel')
+            label(panel,t('Vil du også rense din Linux Mint?|Clean up Linux Mint too?|Linux Mint auch bereinigen?'),'mint')
+            label(panel,t('Ryd APT-cache, opdatér søgeindeks og kør TRIM på understøttede drev.|Clear APT cache, rebuild the search index and run TRIM on supported drives.|APT-Cache leeren, Suchindex aktualisieren und TRIM auf unterstützten Laufwerken ausführen.'))
+            packages=r['plan']['packages']
+            if packages:
+                label(panel,t('Disse pakker og deres systemindstillinger fjernes også.|These packages and their settings will also be removed.|Diese Pakete und ihre Einstellungen werden auch entfernt.'),'warn')
+                view=Gtk.TextView(editable=False,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+                view.get_buffer().set_text(', '.join(packages))
+                sc=Gtk.ScrolledWindow()
+                sc.set_size_request(350,85)
+                sc.add(view)
+                panel.pack_start(sc,False,False,0)
+            else:
+                label(panel,t('Ingen pakker fjernes.|No packages will be removed.|Es werden keine Pakete entfernt.'),'soft')
+            self.choices={}
+            for key in ('thumb','trash'):
+                self.choices[key]=Gtk.CheckButton(label=t(steps[key]))
+                panel.pack_start(self.choices[key],False,False,0)
+            actions=box(panel,True)
+            button(actions,'Ja, start rengøring|Start cleanup|Bereinigung starten',lambda:self.start('clean'),True)
+            button(actions,'Nej tak, afslut|No thanks, exit|Nein, beenden',self.close)
+        elif task=='update' and state=='ok':
+            label(self.home,t(steps['preview']),'warn')
+        if os.path.exists('/run/reboot-required'):
+            button(self.home,'Genstart for at afslutte opdateringen|Restart to finish updating|Zum Abschließen neu starten',self.restart,True)
+        actions=box(self.home,True)
+        button(actions,('Prøv igen|Retry|Wiederholen' if task=='update' and state=='fail' else 'Opdatér igen|Update again|Erneut aktualisieren'),lambda:self.start('update'))
+        button(actions,'Reparer pakker|Repair packages|Pakete reparieren',lambda:self.start('repair'))
+        if r['events']:
+            panel=box(self.home,name='panel')
+            for k,event in r['events'].items():
+                symbol={'ok':'✓','warn':'!','skip':'–','start':'…'}[event]
+                suffix=' · '+t(outcomes['skip']) if event=='skip' else ''
+                label(panel,symbol+'   '+t(steps[k])+suffix,'warn' if event=='warn' else 'soft')
+        self.home.show_all()
+
+    def restart(self):
+        if self.busy or not os.path.exists('/run/reboot-required'):
+            return
+        if question(self,'Genstart nu?|Restart now?|Jetzt neu starten?',
+                    'Gem dit arbejde først. Alle programmer lukkes.|Save your work first. All applications will close.|Zuerst die Arbeit speichern. Alle Programme werden geschlossen.'):
+            try:
+                subprocess.run(['/usr/bin/systemctl','reboot'],check=True,timeout=30)
+            except Exception:
+                self.status.set_text(t('Brug systemmenuen til at genstarte.|Restart from the system menu.|Über das Systemmenü neu starten.'))
+
+if __name__=='__main__':
+    LANG=int(pref('lang','0'))
+    if sys.argv[1:]==['--scheduled']:
+        sys.exit(scheduled())
+    app=Gtk.Application(application_id='dk.mintupdatepro.Desktop')
+    app.connect('activate',lambda a:(a.get_active_window() or Window(a)).present())
+    app.run(None)

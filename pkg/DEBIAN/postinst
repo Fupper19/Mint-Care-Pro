@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    dest=/etc/sudoers.d/99-mint-update-pro
+    tmp=$(mktemp /etc/sudoers.d/.mint-update-pro.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' '%sudo ALL=(root) NOPASSWD: NOSETENV: /usr/lib/mint-update-pro/upgrade ""' > "$tmp"
+    chmod 0440 "$tmp"
+    /usr/sbin/visudo -cf "$tmp"
+    mv -f "$tmp" "$dest"
+fi

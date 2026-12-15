@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mint Care Pro
+Comment=Update Linux Mint, manage cleanup and review maintenance history
+Comment[da]=Opdatér Linux Mint, ryd op og se historik
+Comment[de]=Linux Mint aktualisieren, bereinigen und Verlauf anzeigen
+Exec=/usr/bin/mint-update-pro
+Icon=mint-update-pro
+Terminal=false
+Categories=System;
+Keywords=Mint Update Pro;Rengøring;Opdatering;Linux;Mint;Update;Cleanup;
