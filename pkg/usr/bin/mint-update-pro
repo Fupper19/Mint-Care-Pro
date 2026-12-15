@@ -128,7 +128,7 @@ def make_report(error,details):
             lines.append(line[:240])
         if len(lines)==4:
             break
-    return '\n'.join([system_name()+' · Mint Care Pro 2.3',error]+lines)
+    return '\n'.join([system_name()+' · Mint Care Pro 2.4',error]+lines)
 
 
 def update(progress, log):
@@ -558,24 +558,6 @@ def launch_package(package):
             return
     raise FileNotFoundError('installer')
 
-REPO='https://github.com/Fupper19/Mint-Care-Pro'
-def github_latest():
-    import urllib.request,urllib.error
-    req=urllib.request.Request('https://api.github.com/repos/Fupper19/Mint-Care-Pro/releases/latest',
-        headers={'Accept':'application/vnd.github+json','User-Agent':'Mint-Care-Pro/2.3'})
-    try:
-        with urllib.request.urlopen(req,timeout=12) as response:
-            data=json.loads(response.read(1024*1024))
-    except urllib.error.HTTPError as error:
-        if error.code==404:
-            return 'missing',''
-        raise
-    tag=data['tag_name']
-    if not re.fullmatch(r'v?[0-9]+(?:[.][0-9]+){1,2}',tag):
-        raise ValueError('tag')
-    nums=tuple(int(i) for i in tag.lstrip('v').split('.'))
-    return ('new' if (nums+(0,))[:3]>(2,3,0) else 'current'),tag
-
 PROGRAMS='/usr/lib/mint-update-pro/programs'
 tasks['remove']='Afinstallation|Uninstall|Deinstallation'
 
@@ -621,6 +603,7 @@ class Window(Gtk.ApplicationWindow):
         self.add(self.root)
         self.result=None
         self.build()
+        self.first_check=True
         self.start('update')
 
     def build(self):
@@ -631,7 +614,7 @@ class Window(Gtk.ApplicationWindow):
         head.pack_start(self.emblem,False,False,0)
         self.set_activity(False)
         label(head,'Mint Care Pro','brand')
-        label(head,'2.3','soft',True)
+        label(head,'2.4','soft',True)
         self.language=dropdown(head,['Dansk','English','Deutsch'],LANG)
         self.language.connect('changed',self.language_changed)
         self.stack=Gtk.Stack()
@@ -654,7 +637,7 @@ class Window(Gtk.ApplicationWindow):
         foot=box(self.root,True)
         self.status=label(foot,'','soft',True)
         self.update_button=button(foot,'Opdatér appen|Update app|App aktualisieren',self.update_app)
-        self.update_button.set_tooltip_text(t('Tjek GitHub eller vælg en fil|Check GitHub or choose a file|GitHub prüfen oder Datei wählen'))
+        self.update_button.set_tooltip_text(t('Hent og installér den nyeste appversion|Download and install the latest version|Neueste Version laden und installieren'))
         self.exit_button=button(foot,'Luk|Close|Schließen',self.close)
         self.root.show_all()
         if self.result:
@@ -712,6 +695,14 @@ class Window(Gtk.ApplicationWindow):
                 except Exception as exc:
                     hint.set_text(t('Planen kunne ikke aktiveres. |Could not activate schedule. |Zeitplan nicht aktiviert. ')+str(exc))
             button(panel,'Gem plan|Save schedule|Zeitplan speichern',apply,True)
+            appbox=box(parent,name='panel')
+            label(appbox,'Mint Care Pro','mint')
+            toggle=Gtk.CheckButton(label=t('Opdatér appen ved åbning|Update the app on launch|App beim Öffnen aktualisieren'))
+            toggle.set_active(pref('selfcheck','on')=='on')
+            toggle.connect('toggled',lambda w:save('selfcheck','on' if w.get_active() else 'off'))
+            appbox.pack_start(toggle,False,False,0)
+            label(appbox,t('Efter systemopdateringen hentes nye versioner fra GitHub. Linux Mint beder om godkendelse før installation. Gælder kun, når du åbner appen.|New versions are downloaded from GitHub after system updates. Linux Mint asks before installation. Only on interactive launch.|Neue Versionen werden nach dem Systemupdate von GitHub geladen. Linux Mint fragt vor der Installation. Nur beim Öffnen der App.'),'soft')
+            button(appbox,'Vælg lokal ZIP- eller DEB-fil|Choose local ZIP or DEB|Lokale ZIP- oder DEB-Datei auswählen',self.choose_app)
         parent.show_all()
 
     def programs_page(self,parent):
@@ -854,45 +845,54 @@ class Window(Gtk.ApplicationWindow):
         self.home.show_all()
         threading.Thread(target=self.worker,args=(task,digest,options),daemon=True).start()
 
-    def update_app(self):
+    def update_app(self,automatic=False):
         if self.busy:
             return
-        dialog=Gtk.MessageDialog(transient_for=self,modal=True,message_type=Gtk.MessageType.INFO,
-                                 buttons=Gtk.ButtonsType.NONE,text='Mint Care Pro 2.3')
-        dialog.format_secondary_text(t('Søg efter en ny version på GitHub, eller vælg en ZIP- eller DEB-fil, du allerede har hentet.|Check GitHub for a new release or open a downloaded ZIP or DEB file.|Auf GitHub nach Updates suchen oder eine ZIP- oder DEB-Datei auswählen.'))
-        dialog.add_button(t('Annuller|Cancel|Abbrechen'),Gtk.ResponseType.CANCEL)
-        dialog.add_button(t('Vælg fil|Choose file|Datei wählen'),1)
-        dialog.add_button(t('Tjek GitHub|Check GitHub|GitHub prüfen'),2)
-        choice=dialog.run()
-        dialog.destroy()
-        if choice==1:
-            self.choose_app()
-        elif choice==2:
-            self.busy=True
-            self.root.set_sensitive(False)
-            self.set_activity(True)
-            self.status.set_text(t('Tjekker GitHub …|Checking GitHub …|GitHub wird geprüft …'))
-            def check():
-                try:
-                    result=github_latest()
-                except Exception:
-                    result=('offline','')
-                GLib.idle_add(self.release_result,*result)
-            threading.Thread(target=check,daemon=True).start()
+        self.busy=True
+        self.root.set_sensitive(False)
+        self.set_activity(True)
+        self.status.set_text(t('Søger efter ny appversion …|Checking app version …|Suche nach neuer Version …'))
+        def work():
+            code=4
+            version=''
+            try:
+                with exclusive(),subprocess.Popen([str(LIB/'self-update')],stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True) as proc:
+                    for line in proc.stdout:
+                        state,_,num=line.strip().partition(' ')
+                        if state in ('download','approve'):
+                            GLib.idle_add(self.app_progress,state,num)
+                        elif state=='installed':
+                            version=num
+                    code=proc.wait()
+            except BlockingIOError:
+                code=6
+            except Exception:
+                code=4
+            GLib.idle_add(self.app_done,code,version,automatic)
+        threading.Thread(target=work,daemon=True).start()
 
-    def release_result(self,state,tag):
+    def app_progress(self,state,num):
+        msg='Henter og kontrollerer|Downloading and checking|Laden und prüfen' if state=='download' else 'Godkend installationen af|Approve installation of|Installation bestätigen für'
+        self.status.set_text(t(msg)+' Mint Care Pro '+num)
+
+    def app_done(self,code,version,automatic):
+        self.busy=False
         self.root.set_sensitive(True)
         self.set_activity(False)
-        self.busy=False
-        self.status.set_text('')
-        if state=='new':
-            if question(self,'Mint Care Pro '+tag,'Åbn udgivelsen i din browser. Hent installationsfilen, og brug Opdatér appen → Vælg fil.|Open the release in your browser. Download the installer and use Update app → Choose file.|Version im Browser öffnen. Paket herunterladen und App aktualisieren → Datei wählen verwenden.'):
-                Gtk.show_uri_on_window(self,REPO+'/releases/tag/'+tag,Gdk.CURRENT_TIME)
+        if code==0 and version:
+            self.status.set_text('Mint Care Pro '+version+t(' installeret. Åbn appen igen.| installed. Reopen the app.| installiert. App erneut öffnen.'))
+            self.update_button.set_sensitive(False)
+            self.exit_button.set_label(t('Luk|Close|Schließen'))
+        elif code==0:
+            self.status.set_text(t(outcomes[self.result['state']]) if automatic and self.result else t('Du har den nyeste version.|App is up to date.|Die App ist aktuell.'))
         else:
-            self.status.set_text(t({'missing':'Ingen offentlig udgivelse fundet.|No public release found.|Keine öffentliche Version gefunden.',
-                'current':'Ingen nyere version fundet.|No newer release found.|Keine neuere Version gefunden.',
-                'offline':'Kunne ikke tjekke GitHub.|Cannot check GitHub.|GitHub nicht erreichbar.'}[state]))
-
+            msg={3:'Appopdatering afvist. Filen kunne ikke bekræftes.|Update rejected. File verification failed.|Update abgelehnt. Prüfung fehlgeschlagen.',
+                 4:'Kunne ikke hente appopdateringen. Prøv senere.|Cannot fetch the app update. Retry later.|App-Update nicht abrufbar. Später versuchen.',
+                 6:steps['lock'],126:outcomes['cancel'],127:'Installation ikke godkendt.|Installation not authorised.|Installation nicht genehmigt.'}
+            self.status.set_text(t(msg.get(code,'Appen kunne ikke opdateres. Kontrollér pakkerne.|App upgrade failed. Check packages.|App-Update fehlgeschlagen. Pakete prüfen.')))
+        if self.stack.get_visible_child_name()=='apps':
+            self.show_tab()
 
     def choose_app(self):
         if self.busy:
@@ -1055,6 +1055,11 @@ class Window(Gtk.ApplicationWindow):
         self.render()
         if self.stack.get_visible_child_name() in ('history','system','apps'):
             self.show_tab()
+
+        if self.first_check:
+            self.first_check=False
+            if pref('selfcheck','on')=='on' and (result['state']=='ok' or result.get('issues')==['pending']):
+                self.update_app(automatic=True)
 
     def render(self):
         r=self.result

@@ -1,16 +1,16 @@
-# Mint Care Pro 2.3
+# Mint Care Pro 2.4
 
 Grafisk opdatering og valgfri oprydning til Linux Mint. Dansk, engelsk og tysk.
 
 [![Alle downloads fra GitHub Releases](https://img.shields.io/github/downloads/Fupper19/Mint-Care-Pro/total?style=flat-square&label=Downloads%20i%20alt&color=16835d)](https://github.com/Fupper19/Mint-Care-Pro/releases)
-[![DEB-downloads for version 2.3](https://img.shields.io/github/downloads/Fupper19/Mint-Care-Pro/v2.3.0/MintCarePro-2.3.deb?style=flat-square&label=DEB%202.3&color=16715a)](https://github.com/Fupper19/Mint-Care-Pro/releases/tag/v2.3.0)
-[![ZIP-downloads for version 2.3](https://img.shields.io/github/downloads/Fupper19/Mint-Care-Pro/v2.3.0/MintCarePro-2.3.zip?style=flat-square&label=ZIP%202.3&color=16715a)](https://github.com/Fupper19/Mint-Care-Pro/releases/tag/v2.3.0)
+[![DEB-downloads for version 2.4](https://img.shields.io/github/downloads/Fupper19/Mint-Care-Pro/v2.4.0/MintCarePro-2.4.deb?style=flat-square&label=DEB%202.4&color=16715a)](https://github.com/Fupper19/Mint-Care-Pro/releases/tag/v2.4.0)
+[![ZIP-downloads for version 2.4](https://img.shields.io/github/downloads/Fupper19/Mint-Care-Pro/v2.4.0/MintCarePro-2.4.zip?style=flat-square&label=ZIP%202.4&color=16715a)](https://github.com/Fupper19/Mint-Care-Pro/releases/tag/v2.4.0)
 
-**[Hent DEB-filen](https://github.com/Fupper19/Mint-Care-Pro/releases/download/v2.3.0/MintCarePro-2.3.deb)** · [Hent ZIP-filen](https://github.com/Fupper19/Mint-Care-Pro/releases/download/v2.3.0/MintCarePro-2.3.zip)
+**[Hent DEB-filen](https://github.com/Fupper19/Mint-Care-Pro/releases/download/v2.4.0/MintCarePro-2.4.deb)** · [Hent ZIP-filen](https://github.com/Fupper19/Mint-Care-Pro/releases/download/v2.4.0/MintCarePro-2.4.zip)
 
 Tællerne viser hentninger fra GitHub Releases. Samlet antal omfatter også filer med kontrolsummer. Samme person kan tælle flere gange.
 
-Åbn DEB-filen i Linux Mint. Hvis du har valgt ZIP-filen, skal du først pakke den ud. Version 2.3 erstatter tidligere versioner af mint-update-pro.
+Åbn DEB-filen i Linux Mint. Hvis du har valgt ZIP-filen, skal du først pakke den ud. Version 2.4 erstatter tidligere versioner af mint-update-pro.
 
 ## Programmer
 
@@ -27,10 +27,14 @@ Appen starter systemopdatering med APT og Flatpak ved åbning. Under Plan kan du
 
 Installationen giver medlemmer af sudo-gruppen tilladelse til at køre den medfølgende faste systemopdatering uden adgangskode. Rengøring og reparation bruger særskilt systemgodkendelse. Gennemgå altid listen over pakker før oprydning. Tømning af papirkurven sletter filer permanent.
 
-Knappen Opdatér appen kan kontrollere GitHub Releases eller åbne en lokal ZIP- eller DEB-fil. Brug kun installationsfiler fra en kilde, du stoler på. Versionskontrollen bekræfter ikke afsenderens identitet.
+Ved åbning kontrollerer appen automatisk den seneste stabile udgivelse på GitHub efter systemopdateringen. Kontrollen kører også, hvis der kun er udsatte pakker. Ved en ny version henter appen DEB-filen og beder om systemgodkendelse til installation. Luk og åbn appen bagefter. Under Plan kan du slå dette fra eller vælge en lokal installationsfil. Knappen **Opdatér appen** starter samme kontrol manuelt. Planlagte baggrundsjob installerer ikke nye appversioner.
+
+Opdateringen kontrollerer filens størrelse og SHA-256 mod GitHubs oplysninger samt pakkens navn, arkitektur og versionsnummer. Den baserer sig på tillid til denne GitHub-udgivelse. Det er ikke en uafhængig signatur. Installer kun lokale filer fra en kilde, du stoler på.
+
+**Fra 2.3 eller tidligere** skal du hente og installere 2.4 manuelt én gang. Derefter håndterer appen kommende udgivelser.
 
 ## Byg pakken
 
-Kør `sh build.sh` på et system med dpkg-deb og zip. Kildekoden ligger i pkg. Udgiv version 2.3 som v2.3.0 med ZIP og DEB som vedhæftede filer.
+Kør `sh build.sh` på et system med dpkg-deb og zip. Kildekoden ligger i pkg. Udgiv version 2.4 som v2.4.0 med ZIP og DEB som vedhæftede filer.
 
-Testet med APT-simulering i en isoleret pakkedatabase samt simulerede opdateringer og Flatpak-kald. Grafisk installation og faktisk afinstallation på Linux Mint er endnu ikke verificeret.
+Testet med den byggede DEB-fil, simulerede GitHub-svar og simuleret installation. Der er også kørt en APT-simulering i en isoleret pakkedatabase. Opdatering med rigtig systemgodkendelse på Linux Mint er endnu ikke verificeret.
