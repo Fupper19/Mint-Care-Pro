@@ -79,9 +79,80 @@ def baseline():
         raise ValueError('baseline')
     return packages
 
-def candidates():
-    initial=baseline()
-    manual=set(read(['/usr/bin/apt-mark','showmanual']).split())
+# Third-party applications not supplied as Linux Mint desktop components.
+EXTERNAL=set("""google-chrome-stable google-chrome-beta google-chrome-unstable brave-browser
+vivaldi-stable microsoft-edge-stable spotify-client code codium sublime-text discord
+slack-desktop zoom signal-desktop steam-launcher onlyoffice-desktopeditors obsidian
+bitwarden teams-for-linux opera-stable balena-etcher anydesk teamviewer
+dropbox proton-vpn-gnome-desktop""".split())
+DEB.update({'google-chrome-beta':'Google Chrome Beta','google-chrome-unstable':'Google Chrome Dev',
+            'teams-for-linux':'Teams for Linux','opera-stable':'Opera','balena-etcher':'balenaEtcher',
+            'anydesk':'AnyDesk','teamviewer':'TeamViewer','dropbox':'Dropbox',
+            'proton-vpn-gnome-desktop':'Proton VPN','wine-stable':'Wine','steam':'Steam',
+            'audacious':'Audacious','avidemux':'Avidemux','easytag':'EasyTAG','kid3':'Kid3',
+            'clementine':'Clementine','strawberry':'Strawberry','cheese':'Cheese',
+            'okular':'Okular','scribus':'Scribus','lollypop':'Lollypop','ardour':'Ardour',
+            'transmission-qt':'Transmission Qt','ristretto':'Ristretto','smplayer':'SMPlayer',
+            'openscad':'OpenSCAD','geany':'Geany','kate':'Kate','filelight':'Filelight',
+            'wireshark':'Wireshark','virtualbox-qt':'VirtualBox','remmina':'Remmina'})
+HISTORY=Path('/var/log/apt')
+SECTIONS={'graphics','games','education','science','math','editors','video','sound','net','web','office','text','music','photo'}
+PROTECTED=re.compile(r'^(?:mint|linux|lib|ubuntu|debian|gnome|kde-|xfce|mate-|cinnamon|nemo|systemd|network-|nvidia|xserver|xorg|gsettings|python|grub|bluez|cups|flatpak|snapd|gstreamer|pulseaudio|pipewire|apt|dpkg|timeshift|lightdm|intel-|firmware|mesa|policykit|polkit|dbus|update-|software-|driver|xapp|xed$|xreader$|xviewer$|xplayer$|pix$|firefox|thunderbird|hypnotix|warpinator|webapp-manager|redshift|onboard|orca$|celluloid|rhythmbox|transmission-gtk|simple-scan|baobab|gparted|synaptic|gdebi)')
+def history():
+    # Ignore upgrades, automatic dependencies and transactions with no named requester.
+    installed=set()
+    for path in HISTORY.glob('history.log*'):
+        if not re.fullmatch(r'history[.]log(?:[.]\d+)?(?:[.]gz)?',path.name):
+            continue
+        try:
+            op=gzip.open if path.suffix=='.gz' else open
+            with op(path,'rt',errors='replace') as stream:
+                user=False
+                for line in stream:
+                    if line.startswith('Start-Date:') or not line.strip():
+                        user=False
+                    elif line.startswith('Requested-By:'):
+                        user=bool(re.search(r'\([1-9][0-9]*\)',line))
+                    elif user and line.startswith('Install: '):
+                        for pkg,flags in re.findall(r'(?:^|, )([a-z0-9.+-]+)(?::[a-z0-9-]+)? \(([^)]*)\)',line[9:]):
+                            if 'automatic' not in flags:
+                                installed.add(pkg)
+        except (OSError,EOFError):
+            continue
+    return installed
+
+def desktop_name(path):
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ''
+        data={}
+        with path.open(encoding='utf-8',errors='replace') as fp:
+            current=False
+            for line in fp:
+                line=line.strip()
+                if line.startswith('['):
+                    current=line=='[Desktop Entry]'
+                elif current and '=' in line:
+                    k,v=line.split('=',1)
+                    data[k]=v
+        if data.get('Type')!='Application' or not data.get('Exec') or any(data.get(k,'').lower()=='true' for k in ('Hidden','NoDisplay')):
+            return ''
+        if {'Settings','System','X-GNOME-Settings-Panel','X-XFCE-SettingsDialog'} & set(data.get('Categories','').split(';')):
+            return ''
+        return data.get('Name','')[:80]
+    except OSError:
+        return ''
+
+def candidates(notes=None):
+    if notes is None:
+        notes=[]
+    try:
+        initial=baseline()
+    except (OSError,ValueError,EOFError):
+        initial=None
+        notes.append('partial')
+    added=history()
+    manual={s.split(':')[0] for s in read(['/usr/bin/apt-mark','showmanual']).split()}
     fmt='\t'.join('${'+s+'}' for s in ('Package','db:Status-Abbrev','Version','Installed-Size','Essential','Protected','Priority','Section','Architecture'))+'\n'
     rows=read([DPKG,'-W','-f='+fmt]).splitlines()
     native=read(['/usr/bin/dpkg','--print-architecture']).strip()
@@ -90,46 +161,60 @@ def candidates():
         if len(fields)!=9:
             continue
         key,state,ver,size,essential,protected,priority,section,arch=fields
-        if key not in DEB or key in initial or key not in manual or state!='ii ':
+        if not re.fullmatch('[a-z0-9][a-z0-9+.-]+',key) or PROTECTED.match(key) or key not in manual or state!='ii ':
+            continue
+        if initial is not None and key in initial:
+            continue
+        if initial is None and key not in EXTERNAL and key not in added:
+            if key in DEB:
+                notes.append('uncertain')
             continue
         if essential not in ('','no') or protected not in ('','no') or priority not in ('optional','extra') or arch not in ('all',native):
             continue
-        if section.split('/')[-1] in ('admin','kernel','base','libs','metapackages','x11','system') or not size.isdigit() or not ver:
+        section=section.split('/')[-1]
+        if section in ('admin','kernel','base','libs','metapackages','x11','system') or not size.isdigit() or not ver:
             continue
-        files=read([DPKG,'-L',key]).splitlines()
-        if not any(re.fullmatch('/usr/share/applications/[^/]+[.]desktop',f) for f in files):
+        if key not in DEB and ((initial is None and key not in added) or section not in SECTIONS):
             continue
-        yield dict(key=key,name=DEB[key],scope='deb',version=ver,size=int(size)*1024,ref=key)
+        try:
+            files=read([DPKG,'-L',key]).splitlines()
+        except (OSError,subprocess.SubprocessError):
+            notes.append('scan')
+            continue
+        paths=[Path(f) for f in files if re.fullmatch('/usr/share/applications/[^/]+[.]desktop',f)]
+        if not paths:
+            continue
+        name=DEB.get(key) or next((s for s in map(desktop_name,paths) if s),'')
+        if name:
+            yield dict(key=key,name=name,scope='deb',version=ver,size=int(size)*1024,ref=key)
 
 def safe_plan(key):
-    if key not in DEB:
+    if not re.fullmatch('[a-z0-9][a-z0-9+.-]+',key) or PROTECTED.match(key):
         return False
     report=read([APT,'-s','-o','APT::Get::AutomaticRemove=false','remove',key])
     actions=re.findall(r'^(Remv|Purg|Inst|Conf) (\S+)',report,re.M)
-    return actions==[('Remv',key)] and bool(re.search(r'^0 upgraded, 0 newly installed, 1 to remove and \d+ not upgraded[.]',report,re.M))
+    return actions==[('Remv',key)] and bool(re.search(r'^0 upgraded, 0 newly installed, 1 to remove and [0-9]+ not upgraded[.]',report,re.M))
 
 def flat_candidates(scope):
     if scope not in ('user','system'):
         raise ValueError('scope')
-    rows=read([FP,'list','--'+scope,'--app','--columns=ref,origin,active,size'],True)
+    rows=read([FP,'list','--'+scope,'--app','--columns=application,arch,branch,active,size,name'],True)
     for row in rows.splitlines():
         fields=row.split('\t')
-        if len(fields)!=4:
+        if len(fields)!=6:
+            raise ValueError('flatpak columns')
+        key,arch,branch,commit,size,name=map(str.strip,fields)
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:[.][A-Za-z0-9_-]+){2,}',key) or not commit:
             continue
-        ref,origin,commit,size=fields
-        if ref.startswith('app/'):
-            ref=ref[4:]
-        parts=ref.split('/')
-        if len(parts)!=3 or parts[0] not in FLAT or origin!='flathub' or not commit:
+        if key.lower().startswith(('com.linuxmint.','org.linuxmint.','org.freedesktop.platform','org.gnome.platform','org.gnome.shell','org.kde.platform','org.freedesktop.sdk','org.gnome.sdk','org.kde.sdk')):
             continue
-        if not all(re.fullmatch('[A-Za-z0-9._-]+',s) for s in parts):
+        if not all(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*',s) for s in (arch,branch)):
             continue
-        full='app/'+ref
-        size=size.strip()
+        full='app/'+key+'/'+arch+'/'+branch
         m=re.fullmatch(r'([0-9]+(?:[.,][0-9]+)?)\s*([KMGT]?)(i?)B',size,re.I)
         if m:
             size=str(int(float(m[1].replace(',','.'))*(1024 if m[3] else 1000)**' KMGT'.index(m[2].upper() or ' ')))
-        yield dict(key=parts[0],name=FLAT[parts[0]],scope=scope,ref=full,version=commit,
+        yield dict(key=key,name=FLAT.get(key) or name[:80] or key,scope=scope,ref=full,version=commit,
                    size=int(size) if size.isdigit() else 0)
 
 def token(item):
@@ -139,7 +224,14 @@ def inventory():
     items=[]
     notes=[]
     try:
-        items.extend(item for item in candidates() if safe_plan(item["key"]))
+        for item in candidates(notes):
+            try:
+                if safe_plan(item['key']):
+                    items.append(item)
+                else:
+                    notes.append('blocked')
+            except (OSError,subprocess.SubprocessError):
+                notes.append('scan')
     except (OSError,ValueError,EOFError,subprocess.SubprocessError):
         notes.append('deb')
     if os.path.isfile(FP):
@@ -150,7 +242,7 @@ def inventory():
                 notes.append(scope)
     for item in items:
         item['token']=token(item)
-    return {'items':items,'notes':notes}
+    return {'items':items,'notes':sorted(set(notes))}
 
 def remove(scope,digest):
     if not re.fullmatch('[a-f0-9]{64}',digest) or scope not in ('deb','user','system'):

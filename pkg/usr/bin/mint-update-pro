@@ -128,7 +128,7 @@ def make_report(error,details):
             lines.append(line[:240])
         if len(lines)==4:
             break
-    return '\n'.join([system_name()+' · Mint Care Pro 2.4',error]+lines)
+    return '\n'.join([system_name()+' · Mint Care Pro 2.5',error]+lines)
 
 
 def update(progress, log):
@@ -614,7 +614,7 @@ class Window(Gtk.ApplicationWindow):
         head.pack_start(self.emblem,False,False,0)
         self.set_activity(False)
         label(head,'Mint Care Pro','brand')
-        label(head,'2.4','soft',True)
+        label(head,'2.5','soft',True)
         self.language=dropdown(head,['Dansk','English','Deutsch'],LANG)
         self.language.connect('changed',self.language_changed)
         self.stack=Gtk.Stack()
@@ -707,7 +707,7 @@ class Window(Gtk.ApplicationWindow):
 
     def programs_page(self,parent):
         label(parent,t('Programmer|Applications|Programme'),'big')
-        label(parent,t('Kun kendte tilvalgsprogrammer vises. Størrelsen er et skøn over den plads, du kan frigøre. Delte filer og gemte indstillinger kan reducere tallet.|Only recognised optional apps are shown. Shared files and retained settings may reduce the estimated space savings.|Nur bekannte Zusatzprogramme werden angezeigt. Gemeinsam genutzte Dateien und gespeicherte Einstellungen können den geschätzten Platzgewinn verringern.'),'soft')
+        label(parent,t('Her vises tilvalgsprogrammer, som har bestået kontrollen. Størrelsen er et skøn over den plads, du kan frigøre. Delte filer og gemte indstillinger kan reducere tallet.|Only recognised optional apps are shown. Shared files and retained settings may reduce the estimated space savings.|Nur bekannte Zusatzprogramme werden angezeigt. Gemeinsam genutzte Dateien und gespeicherte Einstellungen können den geschätzten Platzgewinn verringern.'),'soft')
         if self.busy:
             label(parent,t('Listen bliver klar, når opgaven er færdig.|The list will load when the task ends.|Die Liste wird nach dem Vorgang geladen.'),'mint')
             return
@@ -727,17 +727,36 @@ class Window(Gtk.ApplicationWindow):
                 return
             options=data['items']
             notices=[]
-            if 'deb' in data['notes']:
-                notices.append(t('DEB er skjult, fordi installationshistorikken ikke kunne bekræftes.|DEB hidden because the original installation could not be verified.|DEB ausgeblendet, da die ursprüngliche Installation nicht geprüft werden konnte.'))
+            explanations={
+              'partial':'Den oprindelige pakkeliste mangler. Bruger installationshistorik og kendte tredjepartsprogrammer.|Original package list unavailable. Using install history and known third-party apps.|Ursprüngliche Paketliste fehlt. Installationsverlauf und bekannte Drittanbieterprogramme werden verwendet.',
+              'uncertain':'Programmer med ukendt oprindelse er skjult.|Apps of uncertain origin are hidden.|Programme mit unbekannter Herkunft sind ausgeblendet.',
+              'blocked':'Pakker, som påvirker andre pakker, er skjult.|Packages affecting other packages are hidden.|Pakete mit Auswirkungen auf andere Pakete werden ausgeblendet.',
+              'deb':'DEB-pakkerne kunne ikke læses.|Cannot read DEB packages.|DEB-Pakete nicht lesbar.',
+              'scan':'Enkelte pakker kunne ikke kontrolleres.|Some package checks failed.|Einige Paketprüfungen sind fehlgeschlagen.',
+              'timeout':'Søgningen tog for lang tid. Prøv Genindlæs.|Search timed out. Try Reload.|Zeitüberschreitung. Neu laden.',
+              'failure':'Programlisten kunne ikke hentes. Kontrollér installationen.|Unable to load applications. Check installation.|Programme konnten nicht geladen werden. Installation prüfen.'}
+            for k in data['notes']:
+                if k in explanations:
+                    notices.append(t(explanations[k]))
             if any(k in data['notes'] for k in ('user','system')):
                 notices.append(t('Nogle Flatpak-programmer kunne ikke kontrolleres.|Some Flatpak applications could not be checked.|Einige Flatpaks konnten nicht geprüft werden.'))
+            def copy_stats():
+                stats='Mint Care Pro 2.5 · '+system_name()+'\n'+' · '.join(k+' '+str(sum(i['scope']==k for i in options)) for k in ('deb','user','system'))+'\n'+', '.join(data['notes'])
+                cb=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                cb.set_text(stats,-1)
+                cb.store()
+                self.status.set_text(t('Programstatus kopieret|App status copied|Programmstatus kopiert'))
+            if not options or notices:
+                button(parent,'Kopiér programstatus|Copy app status|Programmstatus kopieren',copy_stats).show()
             def redraw(*args):
                 if stamp!=self.view_id:
                     return
                 clear(results)
                 visible=filtered(options,query.get_text(),order.get_active())
                 note.set_text(' · '.join([str(len(visible))+' '+t('vist|shown|angezeigt')]+notices))
-                if not visible:
+                if not options:
+                    label(results,t('Ingen programmer kunne godkendes til afinstallation. Systempakker forbliver beskyttet.|No apps passed the removal checks. System packages remain protected.|Keine Programme zur Entfernung freigegeben. Systempakete bleiben geschützt.'))
+                elif not visible:
                     label(results,t('Ingen programmer matcher filtrene.|No applications match the filters.|Keine passenden Programme gefunden.'))
                 for item in visible:
                     panel=box(results,True,name='panel')
@@ -753,8 +772,10 @@ class Window(Gtk.ApplicationWindow):
         def find():
             try:
                 data=json.loads(subprocess.check_output([PROGRAMS,'list'],timeout=120))
+            except subprocess.TimeoutExpired:
+                data={'items':[],'notes':['timeout']}
             except Exception:
-                data={'items':[],'notes':['deb','user']}
+                data={'items':[],'notes':['failure']}
             GLib.idle_add(display,data)
         threading.Thread(target=find,daemon=True).start()
 
