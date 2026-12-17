@@ -128,7 +128,7 @@ def make_report(error,details):
             lines.append(line[:240])
         if len(lines)==4:
             break
-    return '\n'.join([system_name()+' · Mint Care Pro 2.6',error]+lines)
+    return '\n'.join([system_name()+' · Mint Care Pro 2.7',error]+lines)
 
 
 def update(progress, log):
@@ -604,7 +604,6 @@ class Window(Gtk.ApplicationWindow):
         self.result=None
         self.build()
         self.first_check=True
-        self.start('update')
 
     def build(self):
         clear(self.root)
@@ -614,17 +613,18 @@ class Window(Gtk.ApplicationWindow):
         head.pack_start(self.emblem,False,False,0)
         self.set_activity(False)
         label(head,'Mint Care Pro','brand')
-        label(head,'2.6','soft',True)
+        label(head,'2.7','soft',True)
         self.language=dropdown(head,['Dansk','English','Deutsch'],LANG)
         self.language.connect('changed',self.language_changed)
         self.stack=Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
         self.stack.set_transition_duration(240)
-        switch=Gtk.StackSwitcher(stack=self.stack)
-        self.root.pack_start(switch,False,False,0)
+        switch=box(self.root,True,spacing=0)
+        switch.get_style_context().add_class('linked')
+        self.tabs={}
         self.root.pack_start(self.stack,True,True,0)
         self.pages={}
-        for key,title in [('home','Pleje|Care|Pflege'),('apps','Programmer|Apps|Programme'),('system','System'),('history','Historik|History|Verlauf'),('settings','Plan|Schedule|Zeitplan')]:
+        for key,title in [('home','Pleje|Care|Pflege'),('cleanup','Rengøring|Cleanup|Reinigung'),('apps','Programmer|Apps|Programme'),('system','System'),('history','Historik|History|Verlauf'),('settings','Plan|Schedule|Zeitplan')]:
             scroll=Gtk.ScrolledWindow()
             scroll.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
             content=box(spacing=12)
@@ -632,6 +632,7 @@ class Window(Gtk.ApplicationWindow):
             scroll.add(content)
             self.stack.add_titled(scroll,key,t(title))
             self.pages[key]=content
+            self.tabs[key]=button(switch,title,lambda page=key:self.open_tab(page),key=='home')
         self.home=self.pages['home']
         self.stack.connect('notify::visible-child-name',self.show_tab)
         foot=box(self.root,True)
@@ -642,6 +643,13 @@ class Window(Gtk.ApplicationWindow):
         credits=box(self.root,True)
         label(credits,t('Lavet af HDUUS i samarbejde med ChatGPT|Made by HDUUS in collaboration with ChatGPT|Erstellt von HDUUS in Zusammenarbeit mit ChatGPT'),'soft',True)
         button(credits,'Mine andre apps|My other apps|Meine weiteren Apps',self.other_apps)
+        if not self.result:
+            label(self.home,t('Klar til pleje|Ready for maintenance|Bereit zur Pflege'),'big')
+            panel=box(self.home,name='panel')
+            label(panel,t('Opdatér Linux Mint og Flatpak-programmer. Bagefter kan du vælge at rydde op.|Update Linux Mint and Flatpak apps. You can choose to clean up afterwards.|Linux Mint und Flatpak-Programme aktualisieren. Danach kannst du aufräumen.'))
+            label(panel,t('Tryk på »Pleje« øverst til venstre for at starte.|Click Care at the top left to start.|Zum Starten oben links auf Pflege klicken.'),'mint')
+            label(self.home,t('Vil du kun opdatere Mint Care Pro? Tryk på »Opdatér appen« nederst.|To update only Mint Care Pro, click “Update app” below.|Für Mint Care Pro unten auf „App aktualisieren“ klicken.'),'soft')
+            self.status.set_text(t('Klar|Ready|Bereit'))
         self.root.show_all()
         if self.result:
             self.render()
@@ -694,14 +702,84 @@ class Window(Gtk.ApplicationWindow):
             save('lang',str(LANG))
             GLib.idle_add(self.build)
 
+    def open_tab(self,key):
+        if not self.stack.get_sensitive():
+            return
+        previous=self.stack.get_visible_child_name()
+        self.stack.set_visible_child_name(key)
+        if key=='cleanup' and previous==key and not self.busy:
+            self.show_tab()
+        if key=='home' and not self.busy and (not self.result or previous=='home'):
+            self.start('update')
+
+    def cleanup_page(self,parent):
+        label(parent,t('Rengøring|Cleanup|Reinigung'),'big')
+        if self.busy:
+            label(parent,t('Vent, til den aktuelle opgave er færdig.|Wait for the current task to finish.|Bitte warte, bis die Aufgabe beendet ist.'),'soft')
+            return
+        note=label(parent,t('Undersøger, hvad der kan ryddes op …|Checking cleanup options …|Bereinigung wird geprüft …'),'soft')
+        stamp=self.view_id
+        def display(plan):
+            if stamp!=self.view_id or self.stack.get_visible_child_name()!='cleanup':
+                return False
+            if not plan:
+                note.set_text(t('Kunne ikke kontrollere pakkelisten. Ingen ændringer foretaget.|Package check failed. Nothing changed.|Paketprüfung fehlgeschlagen. Keine Änderungen.'))
+                button(parent,'Prøv igen|Retry|Wiederholen',self.show_tab)
+            else:
+                note.destroy()
+                self.cleanup_panel(parent,plan,True)
+            parent.show_all()
+            return False
+        def inspect():
+            try:
+                plan=preview_plan()
+            except Exception:
+                plan=None
+            GLib.idle_add(display,plan)
+        threading.Thread(target=inspect,daemon=True).start()
+
+    def cleanup_panel(self,parent,plan,standalone):
+        panel=box(parent,name='panel')
+        label(panel,t('Rengøring uden opdatering|Cleanup without updates|Reinigung ohne Update' if standalone else 'Vil du også rense din Linux Mint?|Clean up Linux Mint too?|Linux Mint auch bereinigen?'),'mint')
+        label(panel,t('Ryd APT-cache, opdatér søgeindeks og kør TRIM på understøttede drev.|Clear APT cache, rebuild the search index and run TRIM on supported drives.|APT-Cache leeren, Suchindex aktualisieren und TRIM auf unterstützten Laufwerken ausführen.'))
+        packages=plan['packages']
+        if packages:
+            label(panel,t('Disse pakker og deres systemindstillinger fjernes også.|These packages and their settings will also be removed.|Diese Pakete und ihre Einstellungen werden auch entfernt.'),'warn')
+            view=Gtk.TextView(editable=False,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            view.get_buffer().set_text(', '.join(packages))
+            sc=Gtk.ScrolledWindow()
+            sc.set_size_request(350,85)
+            sc.add(view)
+            panel.pack_start(sc,False,False,0)
+        else:
+            label(panel,t('Ingen pakker fjernes.|No packages will be removed.|Es werden keine Pakete entfernt.'),'soft')
+        choices={}
+        for key in ('thumb','trash'):
+            choices[key]=Gtk.CheckButton(label=t(steps[key]))
+            panel.pack_start(choices[key],False,False,0)
+        actions=box(panel,True)
+        button(actions,'Start rengøring|Start cleanup|Reinigung starten',lambda:self.start('clean',plan,choices),True)
+        button(actions,'Nej tak|No thanks|Nein danke',lambda:self.stack.set_visible_child_name('home')) if standalone else button(actions,'Nej tak|No thanks|Nein danke',self.skip_cleanup)
+
+    def skip_cleanup(self):
+        if self.busy or not self.result:
+            return
+        self.result['plan']=None
+        self.result['skipped_cleanup']=True
+        self.render()
+
     def show_tab(self,*args):
         self.view_id+=1
         key=self.stack.get_visible_child_name()
+        for page,tab in self.tabs.items():
+            tab.set_name('primary' if page==key else 'navigation')
         if not key or key=='home':
             return
         parent=self.pages[key]
         clear(parent)
-        if key=='apps':
+        if key=='cleanup':
+            self.cleanup_page(parent)
+        elif key=='apps':
             self.programs_page(parent)
         elif key=='system':
             label(parent,t('Din computer|Your computer|Ihr Computer'),'big')
@@ -739,11 +817,11 @@ class Window(Gtk.ApplicationWindow):
             button(panel,'Gem plan|Save schedule|Zeitplan speichern',apply,True)
             appbox=box(parent,name='panel')
             label(appbox,'Mint Care Pro','mint')
-            toggle=Gtk.CheckButton(label=t('Opdatér appen ved åbning|Update the app on launch|App beim Öffnen aktualisieren'))
+            toggle=Gtk.CheckButton(label=t('Søg efter appopdateringer efter pleje|Check for app updates after care|Nach der Pflege nach App-Updates suchen'))
             toggle.set_active(pref('selfcheck','on')=='on')
             toggle.connect('toggled',lambda w:save('selfcheck','on' if w.get_active() else 'off'))
             appbox.pack_start(toggle,False,False,0)
-            label(appbox,t('Efter systemopdateringen hentes nye versioner fra GitHub. Linux Mint beder om godkendelse før installation. Gælder kun, når du åbner appen.|New versions are downloaded from GitHub after system updates. Linux Mint asks before installation. Only on interactive launch.|Neue Versionen werden nach dem Systemupdate von GitHub geladen. Linux Mint fragt vor der Installation. Nur beim Öffnen der App.'),'soft')
+            label(appbox,t('Efter systemopdateringen hentes nye versioner fra GitHub. Linux Mint beder om godkendelse før installation. Gælder kun første manuelle pleje efter åbning.|New versions are downloaded from GitHub after system updates. Linux Mint asks before installation. Only after the first manual maintenance run.|Neue Versionen werden nach dem Systemupdate von GitHub geladen. Linux Mint fragt vor der Installation. Nur nach der ersten manuellen Pflege.'),'soft')
             button(appbox,'Vælg lokal ZIP- eller DEB-fil|Choose local ZIP or DEB|Lokale ZIP- oder DEB-Datei auswählen',self.choose_app)
         parent.show_all()
 
@@ -783,7 +861,7 @@ class Window(Gtk.ApplicationWindow):
             if any(k in data['notes'] for k in ('user','system')):
                 notices.append(t('Nogle Flatpak-programmer kunne ikke kontrolleres.|Some Flatpak applications could not be checked.|Einige Flatpaks konnten nicht geprüft werden.'))
             def copy_stats():
-                stats='Mint Care Pro 2.6 · '+system_name()+'\n'+' · '.join(k+' '+str(sum(i['scope']==k for i in options)) for k in ('deb','user','system'))+'\n'+', '.join(data['notes'])
+                stats='Mint Care Pro 2.7 · '+system_name()+'\n'+' · '.join(k+' '+str(sum(i['scope']==k for i in options)) for k in ('deb','user','system'))+'\n'+', '.join(data['notes'])
                 cb=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
                 cb.set_text(stats,-1)
                 cb.store()
@@ -871,7 +949,7 @@ class Window(Gtk.ApplicationWindow):
             self.render()
         self.show_tab()
 
-    def start(self,task):
+    def start(self,task,plan=None,choices=None):
         if self.busy:
             return
         if task=='repair' and not question(self,'Reparer pakker?|Repair packages?|Pakete reparieren?',
@@ -880,14 +958,16 @@ class Window(Gtk.ApplicationWindow):
         options=[]
         digest=None
         if task=='clean':
-            if not self.result or not self.result['plan']:
+            if not plan:
                 return
-            digest=self.result['plan']['digest']
-            options=[k for k,w in self.choices.items() if w.get_active()]
+            digest=plan['digest']
+            options=[k for k,w in choices.items() if w.get_active()]
             if 'trash' in options and not question(self,'Tøm papirkurven permanent?|Permanently empty trash?|Papierkorb endgültig leeren?',
               'Alle filer i din papirkurv, også på tilsluttede drev, slettes. Det kan ikke fortrydes.|All items in your trash, including connected drives, will be deleted. This cannot be undone.|Alle Dateien im Papierkorb, auch auf verbundenen Laufwerken, werden endgültig gelöscht.'):
                 return
         self.busy=True
+        if task=='clean':
+            self.stack.set_visible_child_name('home')
         self.program_notice=''
         self.set_activity(True)
         self.result=None
@@ -925,6 +1005,8 @@ class Window(Gtk.ApplicationWindow):
                         state,_,num=line.strip().partition(' ')
                         if state in ('download','approve'):
                             GLib.idle_add(self.app_progress,state,num)
+                        elif state=='current' and ' / ' in num:
+                            version='current '+num
                         elif state=='installed':
                             version=num
                     code=proc.wait()
@@ -943,7 +1025,16 @@ class Window(Gtk.ApplicationWindow):
         self.busy=False
         self.root.set_sensitive(True)
         self.set_activity(False)
-        if code==0 and version:
+        if code==0 and version.startswith('current '):
+            local,remote=version[8:].split(' / ',1)
+            if local==remote:
+                msg=t('Du har den nyeste version.|You have the latest version.|Die App ist aktuell.')
+            else:
+                msg=t('Din version er nyere.|Your version is newer.|Deine Version ist neuer.')
+            if local!='2.7.0':
+                msg=t('Åbn appen igen.|Reopen the app.|App erneut öffnen.')
+            self.status.set_text(msg+'\n'+t('Installeret |Installed |Installiert ')+local+' · GitHub '+remote)
+        elif code==0 and version:
             self.status.set_text('Mint Care Pro '+version+t(' installeret. Åbn appen igen.| installed. Reopen the app.| installiert. App erneut öffnen.'))
             self.update_button.set_sensitive(False)
             self.exit_button.set_label(t('Luk|Close|Schließen'))
@@ -952,9 +1043,12 @@ class Window(Gtk.ApplicationWindow):
         else:
             msg={3:'Appopdatering afvist. Filen kunne ikke bekræftes.|Update rejected. File verification failed.|Update abgelehnt. Prüfung fehlgeschlagen.',
                  4:'Kunne ikke hente appopdateringen. Prøv senere.|Cannot fetch the app update. Retry later.|App-Update nicht abrufbar. Später versuchen.',
+                 5:'Installationen mislykkedes. Luk andre pakkeprogrammer og prøv igen.|Installation failed. Close other package managers and retry.|Installation fehlgeschlagen. Andere Paketmanager schließen und erneut versuchen.',
+                 7:'GitHub afviste forespørgslen. Prøv igen senere.|GitHub refused the request. Retry later.|GitHub hat die Anfrage abgelehnt. Später versuchen.',
+                 8:'Linux Mint kunne ikke starte godkendelsen. Brug en lokal DEB-fil under Plan.|Authentication unavailable. Choose a local DEB under Schedule.|Autorisierung nicht verfügbar. Lokale DEB unter Zeitplan wählen.',
                  6:steps['lock'],126:outcomes['cancel'],127:'Installation ikke godkendt.|Installation not authorised.|Installation nicht genehmigt.'}
             self.status.set_text(t(msg.get(code,'Appen kunne ikke opdateres. Kontrollér pakkerne.|App upgrade failed. Check packages.|App-Update fehlgeschlagen. Pakete prüfen.')))
-        if self.stack.get_visible_child_name()=='apps':
+        if self.stack.get_visible_child_name() in ('apps','cleanup'):
             self.show_tab()
 
     def choose_app(self):
@@ -1116,10 +1210,10 @@ class Window(Gtk.ApplicationWindow):
         self.exit_button.set_sensitive(True)
         self.language.set_sensitive(True)
         self.render()
-        if self.stack.get_visible_child_name() in ('history','system','apps'):
+        if self.stack.get_visible_child_name() in ('history','system','apps','cleanup'):
             self.show_tab()
 
-        if self.first_check:
+        if self.first_check and result.get('task','update')=='update':
             self.first_check=False
             if pref('selfcheck','on')=='on' and (result['state']=='ok' or result.get('issues')==['pending']):
                 self.update_app(automatic=True)
@@ -1157,33 +1251,16 @@ class Window(Gtk.ApplicationWindow):
             if r['raw']:
                 details(info,'Vis detaljer|Show details|Details anzeigen',r['raw'])
         if r['plan']:
-            panel=box(self.home,name='panel')
-            label(panel,t('Vil du også rense din Linux Mint?|Clean up Linux Mint too?|Linux Mint auch bereinigen?'),'mint')
-            label(panel,t('Ryd APT-cache, opdatér søgeindeks og kør TRIM på understøttede drev.|Clear APT cache, rebuild the search index and run TRIM on supported drives.|APT-Cache leeren, Suchindex aktualisieren und TRIM auf unterstützten Laufwerken ausführen.'))
-            packages=r['plan']['packages']
-            if packages:
-                label(panel,t('Disse pakker og deres systemindstillinger fjernes også.|These packages and their settings will also be removed.|Diese Pakete und ihre Einstellungen werden auch entfernt.'),'warn')
-                view=Gtk.TextView(editable=False,wrap_mode=Gtk.WrapMode.WORD_CHAR)
-                view.get_buffer().set_text(', '.join(packages))
-                sc=Gtk.ScrolledWindow()
-                sc.set_size_request(350,85)
-                sc.add(view)
-                panel.pack_start(sc,False,False,0)
-            else:
-                label(panel,t('Ingen pakker fjernes.|No packages will be removed.|Es werden keine Pakete entfernt.'),'soft')
-            self.choices={}
-            for key in ('thumb','trash'):
-                self.choices[key]=Gtk.CheckButton(label=t(steps[key]))
-                panel.pack_start(self.choices[key],False,False,0)
-            actions=box(panel,True)
-            button(actions,'Ja, start rengøring|Start cleanup|Bereinigung starten',lambda:self.start('clean'),True)
-            button(actions,'Nej tak, afslut|No thanks, exit|Nein, beenden',self.close)
+            self.cleanup_panel(self.home,r['plan'],False)
+        elif r.get('skipped_cleanup'):
+            label(self.home,t('Oprydning sprunget over.|Cleanup skipped.|Bereinigung übersprungen.'),'soft')
         elif task=='update' and state=='ok':
             label(self.home,t(steps['preview']),'warn')
         if os.path.exists('/run/reboot-required'):
             button(self.home,'Genstart for at afslutte opdateringen|Restart to finish updating|Zum Abschließen neu starten',self.restart,True)
         actions=box(self.home,True)
-        button(actions,('Prøv igen|Retry|Wiederholen' if task=='update' and state=='fail' else 'Opdatér igen|Update again|Erneut aktualisieren'),lambda:self.start('update'))
+        if task=='update' and state=='fail':
+            button(actions,'Prøv igen|Retry|Wiederholen',lambda:self.start('update'))
         button(actions,'Reparer pakker|Repair packages|Pakete reparieren',lambda:self.start('repair'))
         if r['events']:
             panel=box(self.home,name='panel')
