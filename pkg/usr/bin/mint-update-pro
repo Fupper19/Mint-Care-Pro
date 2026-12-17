@@ -128,7 +128,7 @@ def make_report(error,details):
             lines.append(line[:240])
         if len(lines)==4:
             break
-    return '\n'.join([system_name()+' · Mint Care Pro 2.5',error]+lines)
+    return '\n'.join([system_name()+' · Mint Care Pro 2.6',error]+lines)
 
 
 def update(progress, log):
@@ -614,7 +614,7 @@ class Window(Gtk.ApplicationWindow):
         head.pack_start(self.emblem,False,False,0)
         self.set_activity(False)
         label(head,'Mint Care Pro','brand')
-        label(head,'2.5','soft',True)
+        label(head,'2.6','soft',True)
         self.language=dropdown(head,['Dansk','English','Deutsch'],LANG)
         self.language.connect('changed',self.language_changed)
         self.stack=Gtk.Stack()
@@ -639,9 +639,51 @@ class Window(Gtk.ApplicationWindow):
         self.update_button=button(foot,'Opdatér appen|Update app|App aktualisieren',self.update_app)
         self.update_button.set_tooltip_text(t('Hent og installér den nyeste appversion|Download and install the latest version|Neueste Version laden und installieren'))
         self.exit_button=button(foot,'Luk|Close|Schließen',self.close)
+        credits=box(self.root,True)
+        label(credits,t('Lavet af HDUUS i samarbejde med ChatGPT|Made by HDUUS in collaboration with ChatGPT|Erstellt von HDUUS in Zusammenarbeit mit ChatGPT'),'soft',True)
+        button(credits,'Mine andre apps|My other apps|Meine weiteren Apps',self.other_apps)
         self.root.show_all()
         if self.result:
             self.render()
+
+    def other_apps(self):
+        title=t('Mine andre apps|My other apps|Meine weiteren Apps')
+        dialog=Gtk.Dialog(title=title,transient_for=self,modal=True,destroy_with_parent=True)
+        dialog.set_name('care')
+        dialog.set_default_size(535,-1)
+        dialog.add_button(t('Luk|Close|Schließen'),Gtk.ResponseType.CLOSE)
+        area=dialog.get_content_area()
+        area.set_border_width(18)
+        area.set_spacing(12)
+        label(area,title,'big')
+        label(area,t('Hent en DEB-fil fra GitHub. Dobbeltklik på filen for at installere appen.|Download a DEB file from GitHub. Double-click the file to install the app.|Lade eine DEB-Datei von GitHub herunter. Ein Doppelklick startet die Installation.'),'soft')
+        apps=[
+            ('MacAir Control 5.2',
+             'Se temperatur og styr blæseren på understøttede MacBook Air-modeller med Linux.|Monitor temperature and control the fan on supported MacBook Air models running Linux.|Temperatur anzeigen und Lüfter auf unterstützten MacBook Air-Modellen unter Linux steuern.',
+             'https://github.com/Fupper19/MacAir-Control/releases/download/v5.2/MacAir-Control-5.2.deb'),
+            ('rEFInd Designer 2.1',
+             'Tilpas rEFInds opstartsmenu med egne billeder og ikoner.|Customise the rEFInd boot menu with your own images and icons.|Gestalte das rEFInd-Startmenü mit eigenen Bildern und Symbolen.',
+             'https://github.com/Fupper19/rEFInd-Designer/raw/main/downloads/rEFIndDesigner21.deb')]
+        def download(url):
+            try:
+                if Gtk.show_uri_on_window(dialog,url,Gtk.get_current_event_time()):
+                    notice.set_text(t('Se hentede filer i din browser.|Check your browser downloads.|Siehe Downloads im Browser.'))
+                    return
+            except GLib.Error:
+                pass
+            notice.set_text(t('Kunne ikke åbne browseren. Kopiér linket herunder.|Could not open browser. Copy the link below.|Browser konnte nicht geöffnet werden. Link unten kopieren.')+'\n'+url)
+        for name,description,url in apps:
+            panel=box(area,name='panel')
+            row=box(panel,True)
+            label(row,name,'mint',True)
+            action=button(row,'Hent .deb|Download .deb|.deb laden',lambda link=url:download(link),True)
+            action.set_tooltip_text(url)
+            action.get_accessible().set_name(action.get_label()+' · '+name)
+            label(panel,t(description))
+        notice=label(area,'','soft')
+        notice.set_selectable(True)
+        dialog.connect('response',lambda d,*_:d.destroy())
+        dialog.show_all()
 
     def language_changed(self,combo):
         global LANG
@@ -741,7 +783,7 @@ class Window(Gtk.ApplicationWindow):
             if any(k in data['notes'] for k in ('user','system')):
                 notices.append(t('Nogle Flatpak-programmer kunne ikke kontrolleres.|Some Flatpak applications could not be checked.|Einige Flatpaks konnten nicht geprüft werden.'))
             def copy_stats():
-                stats='Mint Care Pro 2.5 · '+system_name()+'\n'+' · '.join(k+' '+str(sum(i['scope']==k for i in options)) for k in ('deb','user','system'))+'\n'+', '.join(data['notes'])
+                stats='Mint Care Pro 2.6 · '+system_name()+'\n'+' · '.join(k+' '+str(sum(i['scope']==k for i in options)) for k in ('deb','user','system'))+'\n'+', '.join(data['notes'])
                 cb=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
                 cb.set_text(stats,-1)
                 cb.store()

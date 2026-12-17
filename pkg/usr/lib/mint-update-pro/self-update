@@ -25,7 +25,7 @@ class SecureRedirect(urllib.request.HTTPRedirectHandler):
 def fetch(url):
     if not allowed(url):
         raise Invalid()
-    req=urllib.request.Request(url,headers={'User-Agent':'Mint-Care-Pro/2.5','Accept':'application/vnd.github+json' if url==API else 'application/octet-stream'})
+    req=urllib.request.Request(url,headers={'User-Agent':'Mint-Care-Pro/2.6','Accept':'application/vnd.github+json' if url==API else 'application/octet-stream'})
     return urllib.request.build_opener(urllib.request.ProxyHandler({}),SecureRedirect()).open(req,timeout=18)
 
 def read(*cmd):
